@@ -37,6 +37,24 @@ async function configure() {
     throw new Error("O webhook não respondeu como esperado. Publique o app com o bot configurado e permita o acesso do Telegram à rota, sem login HTTP.");
   }
 
+  // An empty update validates the hosted secret without linking or notifying anyone.
+  const authenticatedProbe = await fetch(webhook, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Telegram-Bot-Api-Secret-Token": config.secret,
+    },
+    body: "{}",
+    redirect: "error",
+    signal: AbortSignal.timeout(12_000),
+  }).catch(() => null);
+  if (authenticatedProbe?.status === 403) {
+    throw new Error("O TELEGRAM_WEBHOOK_SECRET do arquivo não corresponde ao da Hostinger. Confira o valor nos dois lugares e reimplante se editar no painel.");
+  }
+  if (!authenticatedProbe?.ok || (await authenticatedProbe.json().catch(() => null))?.ok !== true) {
+    throw new Error("O webhook não aceitou o teste autenticado. Confira os logs de execução da Hostinger.");
+  }
+
   const bot = await call("getMe");
   if (!bot?.is_bot || String(bot.id) !== config.botId || bot.username?.toLowerCase() !== config.username.toLowerCase()) {
     throw new Error("O token não corresponde ao nome de usuário do bot configurado.");

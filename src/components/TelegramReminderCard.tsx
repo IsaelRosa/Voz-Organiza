@@ -39,7 +39,7 @@ export function TelegramReminderCard() {
           setLink(null);
           setFeedback("Telegram vinculado. Você já pode enviar um teste.");
         } else if (link && current.configured) {
-          setFeedback("Toque em Iniciar no bot e depois verifique novamente.");
+          setFeedback("O vínculo ainda está pendente. Abra o bot pelo link e toque em Iniciar. Se o bot não responder, confira a configuração do webhook.");
         }
         return;
       }

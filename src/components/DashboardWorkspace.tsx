@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   Home,
   Calendar,
@@ -48,6 +48,22 @@ interface DashboardWorkspaceProps {
   onLoggedOut: () => void;
 }
 
+const CLOCK_INTERVAL_MS = 20_000;
+
+function subscribeToClock(onTick: () => void) {
+  const timer = window.setInterval(onTick, CLOCK_INTERVAL_MS);
+  return () => window.clearInterval(timer);
+}
+
+function getClockSnapshot() {
+  return Math.floor(Date.now() / CLOCK_INTERVAL_MS) * CLOCK_INTERVAL_MS;
+}
+
+function getServerClockSnapshot() {
+  // Read the local clock only after hydration: the server may use a different timezone.
+  return null;
+}
+
 export function DashboardWorkspace({
   initialUser,
   initialCapabilities,
@@ -60,8 +76,7 @@ export function DashboardWorkspace({
   const [activeTab, setActiveTab] = useState<ActiveTab>("inicio");
   const [assistantListId, setAssistantListId] = useState<number>();
 
-  // Live clock
-  const [nowDate, setNowDate] = useState<Date>(() => new Date());
+  const now = useSyncExternalStore<number | null>(subscribeToClock, getClockSnapshot, getServerClockSnapshot);
 
   // Domain state
   const [appointments, setAppointments] = useState<AppointmentItem[]>([]);
@@ -94,12 +109,6 @@ export function DashboardWorkspace({
       root.classList.remove("dark");
     }
   }, [user.themePreference]);
-
-  // Live clock update every 20s
-  useEffect(() => {
-    const id = setInterval(() => setNowDate(new Date()), 20_000);
-    return () => clearInterval(id);
-  }, []);
 
   // Register Service Worker & listen for PWA install prompt
   useEffect(() => {
@@ -263,30 +272,32 @@ export function DashboardWorkspace({
 
   // Derived greeting & summaries
   const firstName = user.name.split(" ")[0];
-  const hour = nowDate.getHours();
-  const greeting =
-    hour < 12 ? "Bom dia" : hour < 18 ? "Boa tarde" : "Boa noite";
+  const nowDate = now === null ? null : new Date(now);
+  const hour = nowDate?.getHours();
+  const greeting = hour === undefined ? "Olá"
+    : hour < 12 ? "Bom dia" : hour < 18 ? "Boa tarde" : "Boa noite";
 
-  const formattedDate = new Intl.DateTimeFormat("pt-BR", {
+  const formattedDate = nowDate?.toLocaleDateString("pt-BR", {
     weekday: "long",
     day: "2-digit",
     month: "long",
     year: "numeric",
-  }).format(nowDate);
-  const formattedTime = nowDate.toLocaleTimeString("pt-BR", {
+  });
+  const formattedTime = nowDate?.toLocaleTimeString("pt-BR", {
     hour: "2-digit",
     minute: "2-digit",
   });
 
   const upcomingAppointments = useMemo(() => {
-    const cutoff = Date.now() - 30 * 60_000;
+    if (now === null) return [];
+    const cutoff = now - 30 * 60_000;
     return appointments
       .filter(
         (a) =>
           a.status === "scheduled" && new Date(a.startAt).getTime() >= cutoff
       )
       .slice(0, 4);
-  }, [appointments]);
+  }, [appointments, now]);
 
   const pendingTasks = useMemo(
     () => tasks.filter((t) => t.status === "pendente"),
@@ -448,7 +459,7 @@ export function DashboardWorkspace({
                 </h1>
               </div>
               <p className="mt-0.5 truncate text-xs capitalize text-slate-500 dark:text-slate-400">
-                {formattedDate} • {formattedTime}
+                {formattedDate && formattedTime ? `${formattedDate} • ${formattedTime}` : "\u00a0"}
               </p>
             </div>
 

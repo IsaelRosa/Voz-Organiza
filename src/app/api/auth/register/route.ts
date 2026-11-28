@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
+import { summarizeDatabaseError } from "@/db/diagnostics";
 import { conversationTurns, users } from "@/db/schema";
 import {
   createSessionToken,
@@ -93,7 +94,7 @@ export async function POST(req: Request) {
       { status: 201 }
     );
   } catch (err) {
-    console.error("Register error:", err);
+    console.error(`[db:register] ${summarizeDatabaseError(err)}`);
     return NextResponse.json(
       { error: "Erro ao criar conta. Tente novamente." },
       { status: 500 }

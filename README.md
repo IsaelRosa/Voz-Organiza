@@ -92,6 +92,8 @@ No hPanel, use o preset **Next.js** e mantenha `npm run build`. O script usa Web
 
 Configure as variáveis de ambiente e aplique o schema no PostgreSQL dedicado ao aplicativo. O `drizzle.config.json` original aponta para o banco local, não para uma implantação na Hostinger. Não execute a inicialização em um banco de outro site; para preservar dados existentes, faça backup e planeje a migração separadamente.
 
+Abra `/api/health` no site para testar a conexão. Se retornar `{"ok":false}`, procure `[db:health]` nos **Logs de execução** do hPanel. A linha mostra apenas um código e, quando disponível, uma categoria de erro; não registra a URL do banco nem os parâmetros da consulta.
+
 O agendador precisa chamar o servidor mesmo se ninguém estiver usando o app. Configure `APP_URL` e `CRON_SECRET` e execute a cada minuto:
 
 ```bash

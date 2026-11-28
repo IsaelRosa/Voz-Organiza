@@ -88,6 +88,8 @@ O canal usa a [API oficial de bots](https://core.telegram.org/bots). Não exige 
 - **Business/Unlimited ou Cloud com Web App Node.js:** publique o Next.js em um domínio HTTPS e conecte um **PostgreSQL externo**, por exemplo [Supabase](https://www.hostinger.com/support/connecting-a-supabase-database-to-a-hostinger-node-js-application/). O MySQL do hPanel não substitui o PostgreSQL deste projeto.
 - **VPS:** permite instalar Node.js e PostgreSQL e usar o cron do sistema. **Premium sem Web App Node.js** não executa o backend deste projeto.
 
+No hPanel, use o preset **Next.js** e mantenha `npm run build`. O script usa Webpack porque o Turbopack desta versão do Next.js [requer uma versão de glibc mais nova que a dos servidores de build da Hostinger](https://www.hostinger.com/support/how-to-fix-next-js-16-turbopack-build-errors-on-hostinger/).
+
 Configure as variáveis de ambiente e aplique o schema no PostgreSQL dedicado ao aplicativo. O `drizzle.config.json` original aponta para o banco local, não para uma implantação na Hostinger. Não execute a inicialização em um banco de outro site; para preservar dados existentes, faça backup e planeje a migração separadamente.
 
 O agendador precisa chamar o servidor mesmo se ninguém estiver usando o app. Configure `APP_URL` e `CRON_SECRET` e execute a cada minuto:

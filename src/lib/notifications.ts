@@ -3,7 +3,7 @@ import {
   setVapidDetails,
   sendNotification as sendWebPushNotification,
 } from "web-push";
-import { and, eq, lte, isNull } from "drizzle-orm";
+import { and, asc, eq, lte, isNull } from "drizzle-orm";
 import { db } from "@/db";
 import {
   appSettings,
@@ -12,6 +12,9 @@ import {
   users,
 } from "@/db/schema";
 import { sendExternalMessage } from "@/lib/messaging";
+import { isSupportedPushEndpoint } from "@/lib/push-endpoint";
+import { getTelegramConfig, sendTelegramMessage } from "@/lib/telegram";
+import { getTelegramConnection } from "@/lib/telegram-connections";
 
 let cachedVapid: { publicKey: string; privateKey: string } | null = null;
 
@@ -261,6 +264,10 @@ async function dispatchWebPushToUser(
   const logLines: string[] = [];
 
   for (const sub of subs) {
+    if (!isSupportedPushEndpoint(sub.endpoint)) {
+      logLines.push("Inscrição Push não suportada. Reative o Push no dispositivo.");
+      continue;
+    }
     try {
       await sendWebPushNotification(
         {
@@ -276,7 +283,8 @@ async function dispatchWebPushToUser(
           url: payload.url || "/",
           tag: payload.tag || "voz-organiza-reminder",
           icon: "/icons/icon-192.png",
-        })
+        }),
+        { timeout: 8_000 }
       );
       sentCount++;
     } catch (err: unknown) {
@@ -290,26 +298,20 @@ async function dispatchWebPushToUser(
           .where(eq(pushSubscriptions.id, sub.id));
         logLines.push(`Inscrição expirada (${sub.id}) removida.`);
       } else {
-        logLines.push(
-          `Falha push (${sub.id}): ${
-            err instanceof Error ? err.message : "erro desconhecido"
-          }`
-        );
+        logLines.push(statusCode ? `Falha Push (HTTP ${statusCode}).` : "Falha ao confirmar envio Push.");
       }
     }
   }
 
   return {
     sentCount,
-    logs:
-      logLines.length > 0
-        ? logLines.join(" | ")
-        : `Push entregue para ${sentCount} dispositivo(s).`,
+    logs: [`Push aceito pelo serviço para ${sentCount} dispositivo(s).`, ...logLines].join(" | "),
   };
 }
 
 export async function processDueNotifications(filterUserId?: number) {
   const now = new Date();
+  const telegram = getTelegramConfig();
   const dueRows = await db
     .select()
     .from(notifications)
@@ -326,20 +328,42 @@ export async function processDueNotifications(filterUserId?: number) {
             lte(notifications.scheduledFor, now),
             isNull(notifications.sentAt)
           )
-    );
+    )
+    .orderBy(asc(notifications.scheduledFor), asc(notifications.id))
+    .limit(10);
 
   const dispatched: typeof dueRows = [];
 
-  for (const notif of dueRows) {
-    const pushRes = await dispatchWebPushToUser(notif.userId, {
-      title: notif.title,
-      body: notif.message,
-      url: notif.entityType === "appointment" ? "/?tab=agenda" : "/?tab=tarefas",
-      tag: `notif-${notif.id}`,
-    });
+  for (const due of dueRows) {
+    // Publish to the inbox and claim the external attempt before any network requests.
+    // A cron run and the app polling at the same time must not send the same reminder twice.
+    const [notif] = await db
+      .update(notifications)
+      .set({
+        sentAt: now,
+        deliveryStatus: "sent",
+        deliveryLog: "Registrado no app; tentativa de envio externo em processamento.",
+      })
+      .where(and(eq(notifications.id, due.id), eq(notifications.deliveryStatus, "scheduled"), isNull(notifications.sentAt)))
+      .returning();
+    if (!notif) continue;
 
-    const userRow = await db
+    const extLogs: string[] = [];
+    try {
+      const pushRes = await dispatchWebPushToUser(notif.userId, {
+        title: notif.title,
+        body: notif.message,
+        url: notif.entityType === "appointment" ? "/?tab=agenda" : "/?tab=tarefas",
+        tag: `notif-${notif.id}`,
+      });
+      extLogs.push(pushRes.logs);
+    } catch {
+      extLogs.push("Push: não foi possível iniciar a entrega.");
+    }
+
+    const [user] = await db
       .select({
+        email: users.email,
         phoneNumber: users.phoneNumber,
         whatsappOptIn: users.whatsappOptIn,
         smsOptIn: users.smsOptIn,
@@ -348,34 +372,41 @@ export async function processDueNotifications(filterUserId?: number) {
       .where(eq(users.id, notif.userId))
       .limit(1);
 
-    const extLogs: string[] = [pushRes.logs];
-    const u = userRow[0];
-
-    if (u?.phoneNumber && u.whatsappOptIn) {
+    if (user?.phoneNumber && user.whatsappOptIn) {
       const waRes = await sendExternalMessage({
         channel: "whatsapp",
-        to: u.phoneNumber,
-        body: `🔔 *Voz & Organiza*: ${notif.message}`,
+        accountEmail: user.email,
+        to: user.phoneNumber,
+        body: notif.message,
       });
       extLogs.push(`WhatsApp: ${waRes.detail}`);
     }
 
-    if (u?.phoneNumber && u.smsOptIn) {
+    if (user?.phoneNumber && user.smsOptIn) {
       const smsRes = await sendExternalMessage({
         channel: "sms",
-        to: u.phoneNumber,
+        to: user.phoneNumber,
         body: `Voz & Organiza: ${notif.message}`,
       });
       extLogs.push(`SMS: ${smsRes.detail}`);
     }
 
+    if (telegram) {
+      try {
+        const connection = await getTelegramConnection(notif.userId, telegram.botId);
+        // Linking authorizes future reminders, not a backlog from before the link.
+        if (connection && connection.linkedAt.getTime() <= notif.scheduledFor.getTime()) {
+          const result = await sendTelegramMessage(telegram, connection.chatId, `🔔 Voz & Organiza\n\n${notif.message}`);
+          extLogs.push(`Telegram: ${result.detail}`);
+        }
+      } catch {
+        extLogs.push("Telegram: não foi possível consultar o vínculo.");
+      }
+    }
+
     const [updated] = await db
       .update(notifications)
-      .set({
-        sentAt: now,
-        deliveryStatus: "sent",
-        deliveryLog: extLogs.join(" | "),
-      })
+      .set({ deliveryLog: extLogs.join(" | ") })
       .where(eq(notifications.id, notif.id))
       .returning();
 

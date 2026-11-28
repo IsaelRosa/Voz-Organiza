@@ -4,9 +4,10 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { pushSubscriptions } from "@/db/schema";
 import { getSessionUser } from "@/lib/auth";
+import { isSupportedPushEndpoint } from "@/lib/push-endpoint";
 
 const subscribeSchema = z.object({
-  endpoint: z.string().url(),
+  endpoint: z.string().max(4096).refine(isSupportedPushEndpoint),
   keys: z.object({
     p256dh: z.string().min(10),
     auth: z.string().min(6),

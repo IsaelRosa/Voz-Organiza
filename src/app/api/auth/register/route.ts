@@ -9,11 +9,14 @@ import {
   hashPassword,
   setSessionCookie,
 } from "@/lib/auth";
+import { DEMO_EMAIL } from "@/lib/demo-account";
+import { acceptsSignupCode, requiresSignupCode } from "@/lib/signup-policy";
 
 const registerSchema = z.object({
   name: z.string().trim().min(2, "Informe seu nome completo"),
   email: z.string().trim().email("E-mail inválido").toLowerCase(),
   password: z.string().min(6, "A senha deve ter no mínimo 6 caracteres"),
+  signupCode: z.string().trim().max(256).optional(),
 });
 
 export async function POST(req: Request) {
@@ -25,6 +28,16 @@ export async function POST(req: Request) {
         { error: parsed.error.issues[0]?.message || "Dados inválidos" },
         { status: 400 }
       );
+    }
+
+    if (!acceptsSignupCode(parsed.data.signupCode)) {
+      return NextResponse.json({ error: "Informe o código de cadastro deste site." }, { status: 403 });
+    }
+    if (requiresSignupCode() && parsed.data.password.length < 12) {
+      return NextResponse.json({ error: "Escolha uma senha com pelo menos 12 caracteres." }, { status: 400 });
+    }
+    if (parsed.data.email === DEMO_EMAIL) {
+      return NextResponse.json({ error: "Escolha outro e-mail para a sua conta pessoal." }, { status: 400 });
     }
 
     const existing = await db

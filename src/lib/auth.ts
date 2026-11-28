@@ -4,6 +4,8 @@ import { SignJWT, jwtVerify } from "jose";
 import crypto from "crypto";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
+import { DEMO_EMAIL } from "@/lib/demo-account";
+import { requiresSignupCode } from "@/lib/signup-policy";
 import {
   users,
   appSettings,
@@ -113,7 +115,7 @@ export async function getSessionUser() {
   }
 
   const verified = await verifySessionToken(token);
-  if (!verified) {
+  if (!verified || (requiresSignupCode() && verified.email === DEMO_EMAIL)) {
     return null;
   }
 

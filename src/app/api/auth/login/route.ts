@@ -10,6 +10,8 @@ import {
   verifyPassword,
 } from "@/lib/auth";
 import { ensureDemoUser } from "@/lib/seed";
+import { DEMO_EMAIL } from "@/lib/demo-account";
+import { requiresSignupCode } from "@/lib/signup-policy";
 
 const loginSchema = z.union([
   z.object({ demo: z.literal(true) }),
@@ -28,6 +30,10 @@ export async function POST(req: Request) {
         { error: parsed.error.issues[0]?.message || "Credenciais inválidas" },
         { status: 400 }
       );
+    }
+
+    if (requiresSignupCode() && ("demo" in parsed.data || parsed.data.email === DEMO_EMAIL)) {
+      return NextResponse.json({ error: "Conta Demo indisponível neste site." }, { status: 403 });
     }
 
     if ("demo" in parsed.data) {

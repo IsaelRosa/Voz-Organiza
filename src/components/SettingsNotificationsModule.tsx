@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import {
   BellRing,
   Smartphone,
@@ -16,6 +16,7 @@ import {
   Info,
   Loader2,
 } from "lucide-react";
+import { TelegramReminderCard } from "@/components/TelegramReminderCard";
 import type {
   AppUser,
   NotificationItem,
@@ -54,6 +55,38 @@ function urlBase64ToUint8Array(base64String: string) {
   return outputArray;
 }
 
+type PushStatus = NotificationPermission | "checking" | "install-required" | "insecure" | "unsupported";
+
+function readPushStatus(): PushStatus {
+  if (typeof window === "undefined") return "checking";
+  if (!window.isSecureContext) return "insecure";
+  const appleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const standalone = (navigator as Navigator & { standalone?: boolean }).standalone ||
+    window.matchMedia("(display-mode: standalone)").matches;
+  if (appleMobile && !standalone) return "install-required";
+  if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+    return "unsupported";
+  }
+  return Notification.permission;
+}
+
+function subscribePushStatus(listener: () => void) {
+  window.addEventListener("focus", listener);
+  document.addEventListener("visibilitychange", listener);
+  const mode = window.matchMedia("(display-mode: standalone)");
+  mode.addEventListener("change", listener);
+  return () => {
+    window.removeEventListener("focus", listener);
+    document.removeEventListener("visibilitychange", listener);
+    mode.removeEventListener("change", listener);
+  };
+}
+
+function initialPushStatus(): PushStatus {
+  return "checking";
+}
+
 export function SettingsNotificationsModule({
   user,
   capabilities,
@@ -78,61 +111,53 @@ export function SettingsNotificationsModule({
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
-  const [permStatus, setPermStatus] = useState<string>("checking");
+  const permStatus = useSyncExternalStore(subscribePushStatus, readPushStatus, initialPushStatus);
+  const [pushSetup, setPushSetup] = useState<{
+    registration: ServiceWorkerRegistration;
+    publicKey: Uint8Array<ArrayBuffer>;
+    subscription: PushSubscription | null;
+  } | null>(null);
   const [pushFeedback, setPushFeedback] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
+  const canConfigurePush = permStatus === "default" || permStatus === "granted";
 
   useEffect(() => {
-    if (typeof window !== "undefined" && "Notification" in window) {
-      setPermStatus(Notification.permission);
-    } else {
-      setPermStatus("unsupported");
+    if (!canConfigurePush) return;
+    const controller = new AbortController();
+    async function prepare() {
+      try {
+        const [registration, keyRes] = await Promise.all([
+          navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready),
+          fetch("/api/push/vapid-key", { signal: controller.signal }),
+        ]);
+        const keyData = await keyRes.json();
+        if (!keyRes.ok || typeof keyData.publicKey !== "string") throw new Error("Push key unavailable");
+        const subscription = await registration.pushManager.getSubscription();
+        if (!controller.signal.aborted) {
+          setPushSetup({ registration, publicKey: urlBase64ToUint8Array(keyData.publicKey), subscription });
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setPushFeedback("Não foi possível preparar o Push. Reabra o aplicativo e tente novamente.");
+        }
+      }
     }
-  }, []);
+    void prepare();
+    return () => controller.abort();
+  }, [canConfigurePush]);
 
   async function handleEnablePush() {
+    if (!canConfigurePush || !pushSetup) return;
     setPushFeedback(null);
-    if (typeof window === "undefined" || !("Notification" in window)) {
-      setPushFeedback("Seu navegador não suporta notificações Web Push.");
-      return;
-    }
-    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
-      setPushFeedback(
-        "Service Worker ou PushManager indisponível neste dispositivo/navegador."
-      );
-      return;
-    }
-
     setPushBusy(true);
     try {
-      const permission = await Notification.requestPermission();
-      setPermStatus(permission);
-      if (permission !== "granted") {
-        setPushFeedback(
-          "Permissão não concedida. Autorize as notificações nas configurações do navegador."
-        );
-        return;
-      }
-
-      const registration = await navigator.serviceWorker.register("/sw.js");
-      await navigator.serviceWorker.ready;
-
-      const keyRes = await fetch("/api/push/vapid-key");
-      const keyData = await keyRes.json();
-      if (!keyRes.ok || !keyData.publicKey) {
-        setPushFeedback("Não foi possível obter a chave VAPID do servidor.");
-        return;
-      }
-
-      let sub = await registration.pushManager.getSubscription();
-      if (!sub) {
-        sub = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(keyData.publicKey),
-        });
-      }
-
+      // Safari needs the subscription request to start directly from the user's tap.
+      const sub = pushSetup.subscription ?? await pushSetup.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: pushSetup.publicKey,
+      });
+      setPushSetup({ ...pushSetup, subscription: sub });
       const subJson = sub.toJSON();
       const saveRes = await fetch("/api/push/subscribe", {
         method: "POST",
@@ -148,16 +173,12 @@ export function SettingsNotificationsModule({
         return;
       }
 
-      setPushFeedback(
-        "Dispositivo inscrito com sucesso! Você receberá notificações Push mesmo com o app fechado."
-      );
+      setPushFeedback("Push ativado neste dispositivo. Envie uma notificação de teste para conferir.");
       await onRefreshNotifications();
-    } catch (err) {
-      setPushFeedback(
-        `Erro ao ativar Push: ${
-          err instanceof Error ? err.message : "verifique conexão HTTPS/localhost"
-        }`
-      );
+    } catch {
+      setPushFeedback(readPushStatus() === "denied"
+        ? "Permissão negada. Autorize as notificações do Voz & Organiza nos ajustes do aparelho."
+        : "Não foi possível ativar o Push. Verifique a permissão de notificações e tente novamente.");
     } finally {
       setPushBusy(false);
     }
@@ -169,24 +190,16 @@ export function SettingsNotificationsModule({
     try {
       const res = await fetch("/api/notifications/test", { method: "POST" });
       const data = await res.json();
-      if (res.ok) {
-        if (
-          typeof window !== "undefined" &&
-          "Notification" in window &&
-          Notification.permission === "granted" &&
-          data.pushResult?.sentCount === 0
-        ) {
-          // Local browser notification fallback if Push subscription wasn't registered yet
-          new Notification("Voz & Organiza — Teste de Notificação", {
-            body: data.notification?.message,
-            icon: "/icons/icon-192.png",
-          });
-        }
-        setPushFeedback(
-          `Notificação de teste disparada! (${data.pushResult?.logs || "Registrada no histórico"})`
-        );
-        await onRefreshNotifications();
+      if (!res.ok) {
+        setPushFeedback("Não foi possível enviar o teste de Push.");
+        return;
       }
+      setPushFeedback(data.pushResult?.sentCount > 0
+        ? "O serviço Push aceitou o teste. Confira a central de notificações do aparelho."
+        : `O teste só ficou no histórico do app. ${data.pushResult?.logs || "Ative o Push neste dispositivo."}`);
+      await onRefreshNotifications();
+    } catch {
+      setPushFeedback("Não consegui comunicar com o servidor para testar o Push.");
     } finally {
       setTestBusy(false);
     }
@@ -246,8 +259,7 @@ export function SettingsNotificationsModule({
                     Notificações Push no Celular e Navegador
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    Receba alertas automáticos mesmo com o aplicativo fechado
-                    via Service Worker e Web Push.
+                    Os avisos do sino ficam no app. Para receber alertas com o aplicativo fechado, ative o Push neste aparelho.
                   </p>
                 </div>
               </div>
@@ -258,19 +270,31 @@ export function SettingsNotificationsModule({
                     : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300"
                 }`}
               >
-                {permStatus === "granted" && pushDeviceCount > 0
-                  ? `${pushDeviceCount} dispositivo(s) ativo(s)`
+                {permStatus === "install-required"
+                  ? "Instalação necessária"
                   : permStatus === "denied"
                   ? "Bloqueado"
+                  : permStatus === "granted" && pushDeviceCount > 0
+                  ? `${pushDeviceCount} inscrição(ões) na conta`
                   : "Ativação pendente"}
               </span>
             </div>
+
+            {permStatus === "install-required" ? (
+              <p className="mt-3 rounded-xl bg-blue-50 p-3 text-xs text-blue-800 dark:bg-blue-950/50 dark:text-blue-300">
+                No iPhone ou iPad, use iOS/iPadOS 16.4 ou posterior. No Safari, toque em <strong>Compartilhar → Adicionar à Tela de Início</strong>. Depois, abra pelo ícone e volte aqui para ativar o Push.
+              </p>
+            ) : permStatus === "denied" ? (
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">Autorize as notificações do aplicativo nos ajustes do aparelho.</p>
+            ) : permStatus === "insecure" || permStatus === "unsupported" ? (
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">O Push precisa de um endereço HTTPS e de um navegador compatível.</p>
+            ) : null}
 
             <div className="mt-4 flex flex-wrap gap-2.5">
               <button
                 type="button"
                 onClick={handleEnablePush}
-                disabled={pushBusy}
+                disabled={pushBusy || !canConfigurePush || !pushSetup}
                 className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-violet-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:brightness-105 disabled:opacity-60"
               >
                 {pushBusy ? (
@@ -284,7 +308,7 @@ export function SettingsNotificationsModule({
               <button
                 type="button"
                 onClick={handleSendTestNotification}
-                disabled={testBusy}
+                disabled={testBusy || permStatus !== "granted" || pushDeviceCount === 0}
                 className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 {testBusy ? (
@@ -302,6 +326,8 @@ export function SettingsNotificationsModule({
               </div>
             )}
           </div>
+
+          <TelegramReminderCard />
 
           {/* Preferences Form */}
           <form
@@ -403,10 +429,9 @@ export function SettingsNotificationsModule({
                   </h4>
                 </div>
                 <span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                  {capabilities?.messaging.whatsappAvailable ||
-                  capabilities?.messaging.smsAvailable
-                    ? "API Oficial Conectada"
-                    : "Pronta para Credenciais"}
+                  {capabilities?.messaging.whatsappAvailable
+                    ? "WhatsApp configurado"
+                    : "WhatsApp não configurado"}
                 </span>
               </div>
 
@@ -431,7 +456,7 @@ export function SettingsNotificationsModule({
                       onChange={(e) => setWhatsappOptIn(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600"
                     />
-                    Receber lembretes via WhatsApp
+                    Autorizo lembretes do Voz & Organiza neste número pelo WhatsApp
                   </label>
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
                     <input
@@ -448,13 +473,7 @@ export function SettingsNotificationsModule({
               <div className="mt-3 flex items-start gap-2 rounded-xl bg-white/80 p-2.5 text-[11px] text-slate-500 dark:bg-slate-900/70 dark:text-slate-400">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-500" />
                 <span>
-                  As chaves de servidor ficam protegidas em{" "}
-                  <code className="font-mono">.env</code>:{" "}
-                  <code className="font-mono">
-                    TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM,
-                    WHATSAPP_CLOUD_TOKEN, OPENAI_API_KEY
-                  </code>
-                  .
+                  Marcar as opções só salva a sua preferência. O WhatsApp precisa de um remetente e modelo aprovados no servidor; o SMS tem configuração separada. O teste acima verifica apenas o Push.
                 </span>
               </div>
             </div>
@@ -515,7 +534,7 @@ export function SettingsNotificationsModule({
                   iPhone / iPad (Safari):
                 </strong>{" "}
                 Toque em <em>Compartilhar</em> e depois em{" "}
-                <em>&ldquo;Adicionar à Tela de Início&rdquo;</em>.
+                <em>&ldquo;Adicionar à Tela de Início&rdquo;</em>. Abra pelo ícone criado para ativar o Push.
               </div>
             </div>
           </div>
@@ -563,11 +582,11 @@ export function SettingsNotificationsModule({
 
           <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
             <h3 className="mb-3 font-display text-sm font-bold text-slate-900 dark:text-white">
-              Histórico de Notificações Enviadas ({sentNotifications.length})
+              Histórico de Avisos no App ({sentNotifications.length})
             </h3>
             {sentNotifications.length === 0 ? (
               <p className="py-6 text-center text-xs text-slate-400">
-                Nenhuma notificação enviada ainda.
+                Nenhum aviso registrado ainda.
               </p>
             ) : (
               <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">

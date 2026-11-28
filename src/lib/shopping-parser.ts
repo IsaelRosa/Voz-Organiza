@@ -336,71 +336,152 @@ export function parseSingleShoppingChunk(rawChunk: string): ParsedShoppingItem |
   };
 }
 
-export function extractShoppingItemsFromSentence(rawText: string): ParsedShoppingItem[] {
-  // Remove leading command verbs and trailing list references
-  let body = rawText
-    .replace(/^(?:agora\s+|por favor\s+|entao\s+|então\s+|tambem\s+|também\s+)*/i, "")
-    .replace(
-      /^(?:adicione|adiciona|coloque|coloca|inclua|inclui|bote|bota|ponha|poe|põe|insira|insere|acrescente|acrescenta|preciso comprar|precisamos comprar|compre|comprar|anote|anota)\s+/i,
-      ""
-    )
-    .replace(/^(?:tambem|também|mais)\s+/i, "")
-    .replace(
-      /^(?:na|a|à|para\s+a|pra|em)\s+(?:minha\s+)?lista(?:\s+(?:de|do|da)\s+[\p{L}\s]+?)?\s*[:,-]\s*/iu,
-      ""
-    )
-    .replace(
-      /\s+(?:na|a|à|para\s+a|pra|em)\s+(?:minha\s+)?lista(?:\s+(?:de|do|da)\s+[\p{L}\s]+)?\.?$/iu,
-      ""
-    )
-    .replace(/\s+(?:na|a|à)\s+lista\.?$/i, "")
-    .trim();
+const SHOPPING_LEAD_IN = /^(?:(?:agora|por\s+favor|ent[aã]o|tamb[eé]m|(?:eu\s+)?quero|pode|poderia)[\s,]+)*/i;
+const SHOPPING_ADD_START = /^(?:adicion(?:ar|e|a)|colo(?:car|ca|que)|inclu(?:ir|a|i)|bot(?:ar|e|a)|ponha|p[oõ]e|pôr|insir[ao]|inser(?:ir|e)|acrescent(?:ar|e|a)|anot(?:ar|e|a)|precis(?:o|amos)\s+comprar|compre)\b/i;
+const LIST_CONNECTOR = String.raw`(?:na|no|a|à|ao|em|para|pra)(?:\s+(?:a|o))?\s+`;
+const KNOWN_LIST = String.raw`(?:(?:minha\s+)?lista\s+(?:de|do|da)\s+(?:compras|supermercado|mercado|farm[áa]cia)|supermercado|mercado|farm[áa]cia)`;
+const NAMED_LIST = String.raw`(?:minha\s+)?lista(?:\s+(?:de|do|da)\s+[\p{L}\p{N}\s-]+?)?`;
+const DELIMITED_LIST_START = new RegExp(`^(?:${LIST_CONNECTOR})?${NAMED_LIST}\\s*[:,;]\\s*`, "iu");
+const COMMON_LIST_START = new RegExp(`^(?:${LIST_CONNECTOR})?(?:${KNOWN_LIST}|(?:minha\\s+)?lista(?!\\s+(?:de|do|da)\\b))(?=\\s|[,:;.!?]|$)[\\s,:;.!?-]*`, "iu");
+const LIST_END = new RegExp(`\\s+${LIST_CONNECTOR}(?:${NAMED_LIST}|${KNOWN_LIST})\\s*[.!?]*$`, "iu");
+const EMPTY_ITEM = /^(?:(?:um|uma|algum|alguma|mais)\s+)?(?:item|itens|produtos?|coisas?)(?:\s+nov[oa]s?)?$|^(?:sim|ok|claro|isso|pode ser|mais)$/;
 
-  // If sentence still contains a colon ("lista de supermercado: leite, pão, ovos e queijo"), grab after colon
-  const colonIdx = body.indexOf(":");
-  if (colonIdx !== -1 && colonIdx < body.length - 2) {
-    body = body.slice(colonIdx + 1).trim();
+export function isShoppingAddCommand(rawText: string): boolean {
+  return SHOPPING_ADD_START.test(rawText.trim().replace(SHOPPING_LEAD_IN, ""));
+}
+
+function shoppingCommandBody(rawText: string): string {
+  return rawText
+    .trim()
+    .replace(SHOPPING_LEAD_IN, "")
+    .replace(SHOPPING_ADD_START, "")
+    .replace(/^comprar\b/i, "")
+    .replace(/^[\s,:;!?-]+/, "")
+    .replace(/^(?:tamb[eé]m|mais)\s+/i, "")
+    .replace(/\s*,?\s+por\s+favor[.!?]*$/i, "")
+    .trim();
+}
+
+function parseShoppingItems(body: string): ParsedShoppingItem[] {
+  // A comma between digits belongs to the quantity (e.g. "1,5 litros").
+  return body.split(/(?<!\d),|,(?!\d)|;+|\s+e\s+/i).flatMap((part) => {
+    const parsed = parseSingleShoppingChunk(part);
+    return parsed && !EMPTY_ITEM.test(parsed.normalizedName) ? [parsed] : [];
+  });
+}
+
+export function extractShoppingItemsFromSentence(rawText: string): ParsedShoppingItem[] {
+  return parseShoppingItems(shoppingCommandBody(rawText)
+    .replace(DELIMITED_LIST_START, "")
+    .replace(COMMON_LIST_START, "")
+    .replace(LIST_END, ""));
+}
+
+const LIST_REFERENCE = new RegExp(
+  String.raw`(?:^|\s)(?:${LIST_CONNECTOR})?(?:minha\s+)?lista\b(?:\s+(de\s+compras\s+(?:de|da|do)|de|da|do|das|dos)\b)?`,
+  "iu"
+);
+const STORE_REFERENCE = new RegExp(
+  String.raw`(?:^(?:${LIST_CONNECTOR})?|\s+${LIST_CONNECTOR})(supermercado|mercado|farm[áa]cia)\b`,
+  "iu"
+);
+const QUANTITY_START = new RegExp(String.raw`^(?:\d+(?:[.,]\d+)?|${Object.keys(QTY_WORDS).join("|")})\s+\S`);
+
+function listNameKey(name: string): string {
+  return normalizeText(name).replace(/\s+/g, " ");
+}
+
+function isOneTypo(left: string, right: string): boolean {
+  if (Math.min(left.length, right.length) < 5 || Math.abs(left.length - right.length) > 1) return false;
+  const [short, long] = left.length <= right.length ? [left, right] : [right, left];
+  let i = 0;
+  while (i < short.length && short[i] === long[i]) i++;
+  if (short.length < long.length) return short.slice(i) === long.slice(i + 1);
+  if (i === short.length) return false;
+  return short.slice(i + 1) === long.slice(i + 1) || (
+    short[i] === long[i + 1] && short[i + 1] === long[i] && short.slice(i + 2) === long.slice(i + 2)
+  );
+}
+
+function stripListSeparator(text: string): string {
+  return text.replace(/^[\s,:;.!?–—-]+/, "").trim();
+}
+
+function matchListName<T extends { name: string }>(fragment: string, lists: readonly T[], listFirst: boolean) {
+  const tokens = [...fragment.matchAll(/[^\s,:;.!?]+/gu)];
+  const matches = lists.flatMap((list) => {
+    const key = listNameKey(list.name);
+    return (key === "supermercado" ? [key, "mercado", "compras"] : [key]).flatMap((alias) => {
+      const lastToken = tokens[(alias.match(/[^\s,:;.!?]+/gu)?.length ?? 0) - 1];
+      if (!lastToken) return [];
+      const end = lastToken.index + lastToken[0].length;
+      const tail = fragment.slice(end);
+      const itemText = stripListSeparator(tail);
+      if (!listFirst && itemText) return [];
+      const spokenName = listNameKey(fragment.slice(0, end));
+      const exact = spokenName === alias;
+      if (!exact && (alias !== key || !isOneTypo(spokenName, key))) return [];
+      return [{ list, end, itemText, exact, alias: alias !== key, separated: /^\s*[:,;–—]/u.test(tail) }];
+    });
+  });
+  const exact = matches.filter((match) => match.exact).sort((a, b) =>
+    Number(b.separated) - Number(a.separated) || b.end - a.end || Number(a.alias) - Number(b.alias)
+  );
+  const best = exact[0];
+  if (!best) {
+    // A single obvious typo (e.g. "semna") is OK; never guess between lists.
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  if (!listFirst || best.separated) return best;
+
+  // Old automatic lists can include the item in their name, e.g. "Dezembro dois arroz".
+  // Prefer the existing "Dezembro" followed by a quantity or a known grocery item.
+  return exact.find((match) => {
+    if (match.end >= best.end) return false;
+    const swallowed = listNameKey(fragment.slice(match.end, best.end));
+    return QUANTITY_START.test(swallowed) || (!best.itemText && CATEGORY_KEYWORDS.some(
+      ({ keywords }) => keywords.includes(swallowed)
+    ));
+  }) || best;
+}
+
+export function parseShoppingAddition<T extends { name: string }>(rawText: string, lists: readonly T[]) {
+  const body = shoppingCommandBody(rawText);
+  const reference = body.match(LIST_REFERENCE);
+  if (reference) {
+    const before = body.slice(0, reference.index).trim();
+    const after = stripListSeparator(body.slice(reference.index! + reference[0].length));
+    const match = matchListName(after, lists, !before);
+    if (match) {
+      return { list: match.list, hasNamedList: true, items: parseShoppingItems(before || match.itemText) };
+    }
+    if (reference[1] || (before && after)) return { list: null, hasNamedList: true, items: [] };
+    return { list: null, hasNamedList: false, items: parseShoppingItems(before || after) };
   }
 
-  // Split by commas, semicolons, and " e " (while preserving phrases like "sabão em pó" — note "em" != "e")
-  const rawParts = body
-    .split(/[,;]+|\s+e\s+/i)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  const items: ParsedShoppingItem[] = [];
-  for (const part of rawParts) {
-    const parsed = parseSingleShoppingChunk(part);
-    if (parsed) {
-      items.push(parsed);
+  const store = body.match(STORE_REFERENCE);
+  if (store) {
+    const before = body.slice(0, store.index).trim();
+    const after = stripListSeparator(body.slice(store.index! + store[0].length));
+    if (!before || !after) {
+      const match = matchListName(store[1], lists, false);
+      return { list: match?.list ?? null, hasNamedList: true, items: parseShoppingItems(before || after) };
     }
   }
-
-  return items;
+  return { list: null, hasNamedList: false, items: parseShoppingItems(body) };
 }
 
 export function extractTargetListName(rawText: string): string | null {
   const norm = normalizeText(rawText);
-  const m = norm.match(
-    /lista\s+(?:de\s+compras\s+|de\s+|do\s+|da\s+)([a-z0-9\s]{2,30}?)(?:$|[:.,!?]|\s+(?:e|com|para)\b)/
-  );
-  if (m && m[1]) {
-    const candidate = m[1].trim();
-    if (
-      candidate === "compras" ||
-      candidate === "supermercado" ||
-      candidate === "mercado"
-    ) {
-      return "Supermercado";
-    }
-    return capitalizeFirst(candidate);
-  }
-  if (norm.includes("supermercado") || norm.includes("mercado")) {
-    return "Supermercado";
-  }
-  if (norm.includes("farmacia")) {
-    return "Farmácia";
-  }
+  // Match known lists before the generic name so a voice prefix such as
+  // "na lista do supermercado leite" doesn't create a list named "Supermercado leite".
+  const known = norm.match(/\blista\s+(?:de|do|da)\s+(supermercado|mercado|farmacia|compras(?!\s+d[aeo]\s+))\b/);
+  if (known) return known[1] === "farmacia" ? "Farmácia" : "Supermercado";
+
+  const named = norm.match(/\blista\s+(?:de\s+compras\s+|de\s+|do\s+|da\s+)([a-z0-9 -]{2,30}?)(?:$|[:.,;!?]|\s+(?:e|com|para)\b)/);
+  if (named) return capitalizeFirst(named[1]);
+  if (/\b(?:supermercado|mercado)\b/.test(norm)) return "Supermercado";
+  if (/\bfarmacia\b/.test(norm)) return "Farmácia";
   return null;
 }
 

@@ -20,6 +20,7 @@ import {
   normalizeText,
   parsePortugueseDateTime,
   zonedPartsToUtcDate,
+  type ParsedDateTimePt,
 } from "@/lib/datetime-pt";
 import {
   cancelEntityNotifications,
@@ -30,6 +31,9 @@ import {
   extractShoppingItemsFromSentence,
   extractTargetListName,
   formatShoppingItemLine,
+  isShoppingAddCommand,
+  parseShoppingAddition,
+  type ParsedShoppingItem,
 } from "@/lib/shopping-parser";
 
 export interface AssistantActionSummary {
@@ -108,7 +112,7 @@ function extractParticipantsAndTopic(rawText: string): {
   // Extract topic ("sobre ...", "para discutir ...", "para tratar de ...", "assunto ...")
   let topic: string | null = null;
   const topicPatterns = [
-    /(?:para\s+(?:discutir|tratar|falar\s+sobre|alinhar|apresentar|definir)|sobre\s+o\s+assunto|sobre|com\s+o\s+tema|assunto\s*:?)\s+([^.,;!?]+?)(?=\s+(?:na|no|em|às|as|amanhã|amanha|hoje|com\s+a|com\s+o|pelo|via)\b|[.,;!?]|$)/i,
+    /(?:para\s+(?:discutir|tratar|falar\s+sobre|alinhar|apresentar|definir)|sobre\s+o\s+assunto|sobre|com\s+o\s+tema|assunto\s*:?)\s+([^.,;!?]+?)(?=\s+(?:na|no|em|[àa]s|(?:para\s+)?(?:depois\s+de\s+amanh[ãa]|amanh[ãa]|hoje)|com\s+a|com\s+o|pelo|via)(?=\s|[.,;!?]|$)|[.,;!?]|$)/i,
     /(?:sobre|para\s+discutir|para\s+tratar\s+de)\s+([^.,;!?]+)$/i,
   ];
   for (const pat of topicPatterns) {
@@ -133,7 +137,7 @@ function extractParticipantsAndTopic(rawText: string): {
   // Extract participants ("com o pessoal da universidade", "com a equipe da Kronos", "com João e Maria")
   const participants: string[] = [];
   const partMatch = rawText.match(
-    /\bcom\s+((?:a|o|os|as)?\s*(?:equipe|pessoal|time|grupo|dr\.?|dra\.?)?\s*[\p{L}0-9\s.'-]+?)(?=\s+(?:na|no|em|para|sobre|às|as|amanhã|amanha|hoje|coloque|marque|agende)\b|[.,;!?]|$)/iu
+    /\bcom\s+((?:a|o|os|as)?\s*(?:equipe|pessoal|time|grupo|dr\.?|dra\.?)?\s*[\p{L}0-9\s.'-]+?)(?=\s+(?:na|no|em|para|sobre|[àa]s|depois\s+de\s+amanh[ãa]|amanh[ãa]|hoje|coloque|marque|agende)(?=\s|[.,;!?]|$)|[.,;!?]|$)/iu
   );
   if (partMatch && partMatch[1]) {
     const rawPart = partMatch[1]
@@ -173,14 +177,29 @@ function buildAppointmentTitle(info: {
   return info.baseNoun;
 }
 
-function isExplicitNewIntentCommand(norm: string): boolean {
-  return (
-    /\b(agende|agendar|marque|marcar|tenho uma|tenho um|adicione|coloque|inclua|bote|ponha|mostre|quais|o que tenho|o que falta|o que preciso|ja comprei|já comprei|me lembre|lembre-me|lembre me|adicione como tarefa|marque como concluida|cancele|desmarque|exclua|limpe|bom dia|boa tarde|boa noite|ola|olá|oi|ajuda|obrigado|obrigada)\b/.test(
-      norm
-    ) ||
-    /\blista\b/.test(norm) ||
-    /\bsupermercado\b/.test(norm)
+function getAppointmentDate(dt: ParsedDateTimePt): ParsedDateTimePt["dateYmd"] {
+  // A week or month is useful for searches, but not a specific booking date.
+  if (dt.rangeType === "week" || dt.rangeType === "next_week" || dt.rangeType === "month") {
+    return null;
+  }
+  return dt.dateYmd;
+}
+
+function extractTaskCommand(rawText: string): string | null {
+  const command = rawText.replace(
+    /^(?:(?:por\s+favor|agora|ent[aã]o|(?:eu\s+)?quero|preciso|pode|poderia)[\s,]+)*/i,
+    ""
   );
+  const prefix = command.match(
+    /^(?:me\s+lembr(?:e|ar)(?:\s+de)?|lembre[-\s]+me(?:\s+de)?|lembrar\s+de|(?:(?:cri(?:ar|e|a)|adicion(?:ar|e|a)|anot(?:ar|e|a)|colo(?:car|ca|que))\s+(?:como\s+)?(?:(?:uma|a)\s+)?)?(?:nova\s+)?tarefa(?:\s+(?:de|para|[eé]|adicionar))?)(?=\s|[,:;.!?-]|$)/i
+  );
+  return prefix ? command.slice(prefix[0].length).replace(/^[\s,:;.!?-]+/, "") : null;
+}
+
+function isExplicitNewIntentCommand(norm: string): boolean {
+  // Check the start of a new command, not words inside an answer such as
+  // "enviar a lista de compras" when we asked for the name of a task.
+  return /^(?:(?:por favor|agora|entao|quero|pode)[\s,]+)*(?:agende|agendar|marque|marcar|tenho uma|tenho um|coloque na (?:minha )?agenda|mostre|quais|o que tenho|o que falta|o que preciso|ja comprei|conclui|cancele|desmarque|exclua|limpe|bom dia|boa tarde|boa noite|ola|oi|ajuda|obrigado|obrigada)\b/.test(norm);
 }
 
 async function getOrCreateContext(userId: number, defaultListId: number) {
@@ -218,50 +237,16 @@ async function updateContext(
     .where(eq(assistantContext.userId, userId));
 }
 
-async function resolveShoppingList(userId: number, rawText: string, ctxLastListId: number | null) {
-  const allLists = await db
-    .select()
-    .from(shoppingLists)
-    .where(eq(shoppingLists.userId, userId))
-    .orderBy(asc(shoppingLists.id));
+type ShoppingListRow = typeof shoppingLists.$inferSelect;
 
+function contextualShoppingList(lists: readonly ShoppingListRow[], lastListId: number | null) {
+  return lists.find((list) => list.id === lastListId) || lists.find((list) => list.isDefault) || lists[0];
+}
+
+function resolveShoppingList(lists: readonly ShoppingListRow[], rawText: string, lastListId: number | null) {
   const targetName = extractTargetListName(rawText);
-  if (targetName) {
-    const normTarget = normalizeText(targetName);
-    const existing = allLists.find((l) => normalizeText(l.name) === normTarget);
-    if (existing) return existing;
-
-    // Create new named list automatically if user specifically named one (e.g. "lista da farmácia")
-    const [created] = await db
-      .insert(shoppingLists)
-      .values({
-        userId,
-        name: targetName,
-        icon: normTarget.includes("farmacia") ? "pill" : "shopping-cart",
-        isDefault: false,
-      })
-      .returning();
-    return created;
-  }
-
-  if (ctxLastListId) {
-    const last = allLists.find((l) => l.id === ctxLastListId);
-    if (last) return last;
-  }
-
-  const def = allLists.find((l) => l.isDefault) || allLists[0];
-  if (def) return def;
-
-  const [created] = await db
-    .insert(shoppingLists)
-    .values({
-      userId,
-      name: "Supermercado",
-      icon: "shopping-cart",
-      isDefault: true,
-    })
-    .returning();
-  return created;
+  if (!targetName) return contextualShoppingList(lists, lastListId);
+  return lists.find((list) => normalizeText(list.name) === normalizeText(targetName));
 }
 
 async function maybePolishReplyWithOpenAI(params: {
@@ -313,6 +298,15 @@ export async function processAssistantMessage(params: {
 }): Promise<AssistantTurnResponse> {
   const rawText = params.message.trim();
   const norm = normalizeText(rawText);
+  const taskCommand = extractTaskCommand(rawText);
+  const shoppingShortcut = /^(?:lista\s+(?:de|do|da)\s+)?(?:supermercado|mercado|farmacia)[.!?]*$|^lista\s+de\s+compras[.!?]*$/.test(norm);
+  const shoppingRequested = taskCommand === null && (
+    shoppingShortcut || (isShoppingAddCommand(rawText) && (
+      /\b(lista|supermercado|mercado|farmacia)\b/.test(norm) ||
+      !/\b(tarefa|reuniao|consulta|agenda|compromisso|lembre|lembrete)\b/.test(norm)
+    ))
+  );
+  const additionRequested = shoppingRequested || taskCommand !== null;
 
   // Fetch user profile & ensure workspace
   const userRows = await db
@@ -328,7 +322,8 @@ export async function processAssistantMessage(params: {
   const existingLists = await db
     .select()
     .from(shoppingLists)
-    .where(eq(shoppingLists.userId, params.userId));
+    .where(eq(shoppingLists.userId, params.userId))
+    .orderBy(asc(shoppingLists.id));
   let defaultListId =
     existingLists.find((l) => l.isDefault)?.id ?? existingLists[0]?.id;
   if (!defaultListId) {
@@ -341,6 +336,7 @@ export async function processAssistantMessage(params: {
         isDefault: true,
       })
       .returning();
+    existingLists.push(newL);
     defaultListId = newL.id;
   }
 
@@ -402,15 +398,100 @@ export async function processAssistantMessage(params: {
     };
   };
 
+  async function scheduleAppointment(
+    draft: PendingSlotState["draft"],
+    dateYmd: ParsedDateTimePt["dateYmd"],
+    timeHm: ParsedDateTimePt["timeHm"]
+  ): Promise<AssistantTurnResponse> {
+    if (!dateYmd || !timeHm) {
+      await updateContext(params.userId, {
+        pendingSlot: {
+          type: "create_appointment",
+          missingField: timeHm ? "date" : "time",
+          draft: {
+            ...draft,
+            dateIso: dateYmd
+              ? [dateYmd.year, dateYmd.month, dateYmd.day].map((n) => String(n).padStart(2, "0")).join("-")
+              : undefined,
+            timeStr: timeHm
+              ? [timeHm.hour, timeHm.minute].map((n) => String(n).padStart(2, "0")).join(":")
+              : undefined,
+          },
+          createdAt: new Date().toISOString(),
+        },
+      });
+
+      const question = dateYmd
+        ? "Qual horário você deseja? Por exemplo, às 15 horas."
+        : timeHm
+        ? "Para qual dia? Por exemplo, amanhã."
+        : "Claro! Para qual dia e horário? Por exemplo, amanhã às 15 horas.";
+      const resolvedIntent = dateYmd
+        ? "appointment_ask_time"
+        : timeHm
+        ? "appointment_ask_date"
+        : "appointment_ask_date_time";
+
+      return finalize(question, resolvedIntent, { type: "slot_requested", navigateTab: "agenda" }, true);
+    }
+
+    const startAt = zonedPartsToUtcDate({ ...dateYmd, ...timeHm }, timeZone);
+    const durationMinutes = draft.durationMinutes || 60;
+    const [created] = await db
+      .insert(appointments)
+      .values({
+        userId: params.userId,
+        title: draft.title || "Compromisso",
+        description: draft.description || null,
+        startAt,
+        endAt: new Date(startAt.getTime() + durationMinutes * 60_000),
+        durationMinutes,
+        location: draft.location || null,
+        participants: draft.participants || [],
+        category: draft.category || "geral",
+        reminderOffsets: defaultOffsets,
+        status: "scheduled",
+        source: params.inputMode,
+      })
+      .returning();
+
+    await scheduleAppointmentNotifications({
+      userId: params.userId,
+      appointmentId: created.id,
+      title: created.title,
+      startAt: created.startAt,
+      offsetsMinutes: defaultOffsets,
+    });
+
+    const askTopic = !draft.description && draft.category === "reuniao";
+    await updateContext(params.userId, {
+      lastAppointmentId: created.id,
+      pendingSlot: askTopic
+        ? {
+            type: "update_appointment_topic",
+            missingField: "topic",
+            draft: { appointmentId: created.id, title: created.title },
+            createdAt: new Date().toISOString(),
+          }
+        : null,
+    });
+
+    const confirmation = `Agendei: ${created.title}, ${formatFriendlyDateTimePt(created.startAt, timeZone)}.`;
+    return finalize(
+      `${confirmation} ${askTopic ? "Quer adicionar um assunto?" : "Lembretes automáticos configurados!"}`,
+      askTopic ? "appointment_created_ask_topic" : "appointment_created",
+      { type: "appointment_created", affectedIds: [created.id], navigateTab: "agenda" },
+      true
+    );
+  }
+
   // =========================================================================
   // 1. CHECK PENDING CONFIRMATION (destructive operations)
   // =========================================================================
   if (ctx.pendingConfirmation) {
     const pending = ctx.pendingConfirmation;
-    const isYes =
-      /^(sim|s|claro|pode|com certeza|confirmo|confirmar|ok|isso|faca|faça|apague|limpe|cancele|exclua)\b/.test(
-        norm
-      );
+    const isYes = !additionRequested &&
+      /^(sim|s|claro|pode|com certeza|confirmo|confirmar|ok|isso|faca|faça|apague|limpe|cancele|exclua)\b/.test(norm);
     const isNo =
       /^(nao|não|n|deixa|cancelar|cancela|manter|mantenha|mudei de ideia|negativo|pare)\b/.test(
         norm
@@ -499,7 +580,7 @@ export async function processAssistantMessage(params: {
     }
 
     // If user typed something unrelated, remind or let new explicit command proceed
-    if (!isExplicitNewIntentCommand(norm)) {
+    if (!additionRequested && !isExplicitNewIntentCommand(norm)) {
       return finalize(
         `Ainda estou aguardando sua confirmação para ${pending.description}. Deseja continuar? Responda "sim" ou "não".`,
         "awaiting_confirmation",
@@ -517,9 +598,19 @@ export async function processAssistantMessage(params: {
   if (ctx.pendingSlot) {
     const slot = ctx.pendingSlot;
 
-    // If user explicitly switched to a different command, clear slot and continue normally
-    if (isExplicitNewIntentCommand(norm)) {
+    const awaitingAddition = slot.type === "create_task" || slot.type === "add_shopping_items";
+    if (awaitingAddition && /^(?:nao(?: quero(?: adicionar)?| precisa)?|cancelar|cancela|deixa(?: pra la| para la)?)[.!?]*$/.test(norm)) {
       await updateContext(params.userId, { pendingSlot: null });
+      return finalize("Tudo bem, não adicionei nada.", "addition_cancelled", { type: "confirmation_aborted" }, true);
+    }
+
+    // A new command takes precedence over an answer to the previous question.
+    if (additionRequested || isExplicitNewIntentCommand(norm)) {
+      await updateContext(params.userId, { pendingSlot: null });
+    } else if (slot.type === "create_task") {
+      return createTask(rawText, slot.draft.dueAtIso);
+    } else if (slot.type === "add_shopping_items") {
+      return handleShoppingAddition(rawText, slot.draft.shoppingListId ?? null);
     } else if (slot.type === "update_appointment_topic" && slot.draft.appointmentId) {
       const declinesTopic =
         /^(nao|não|nao precisa|não precisa|so isso|só isso|nada|tudo certo|sem assunto|pode deixar|ok|obrigado|obrigada)\b/.test(
@@ -603,137 +694,50 @@ export async function processAssistantMessage(params: {
       await updateContext(params.userId, { pendingSlot: null });
     } else if (slot.type === "create_appointment") {
       const dt = parsePortugueseDateTime(rawText, timeZone);
-      const nowParts = getLocalParts(new Date(), timeZone);
-      const extraInfo = extractParticipantsAndTopic(rawText);
+      let dateYmd = getAppointmentDate(dt);
+      let timeHm = dt.timeHm;
 
-      let dateYmd = slot.draft.dateIso
-        ? (() => {
-            const [y, m, d] = slot.draft.dateIso!.split("-").map(Number);
-            return { year: y, month: m, day: d };
-          })()
-        : dt.dateYmd;
+      if (!dateYmd && slot.draft.dateIso) {
+        const [year, month, day] = slot.draft.dateIso.split("-").map(Number);
+        dateYmd = { year, month, day };
+      }
+      if (!timeHm && slot.draft.timeStr) {
+        const [hour, minute] = slot.draft.timeStr.split(":").map(Number);
+        timeHm = { hour, minute };
+      }
 
-      let timeHm = slot.draft.timeStr
-        ? (() => {
-            const [h, m] = slot.draft.timeStr!.split(":").map(Number);
-            return { hour: h, minute: m };
-          })()
-        : dt.timeHm;
-
-      if (dt.hasDate && dt.dateYmd) dateYmd = dt.dateYmd;
-      if (dt.hasTime && dt.timeHm) timeHm = dt.timeHm;
-
-      // Support bare number answer like "15" or "15 horas" when missing time
+      // Speech transcripts may add punctuation to a standalone answer such as "15.".
       if (!timeHm && slot.missingField === "time") {
-        const bareNum = norm.match(/^(\d{1,2})(?::(\d{2}))?$/);
-        if (bareNum) {
-          const h = Number(bareNum[1]);
-          const m = Number(bareNum[2] || 0);
-          if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-            timeHm = { hour: h, minute: m };
-          }
+        const bareHour = norm.match(/^(\d{1,2})[.!?]*$/);
+        if (bareHour && Number(bareHour[1]) <= 23) {
+          timeHm = { hour: Number(bareHour[1]), minute: 0 };
         }
       }
 
-      if (!dateYmd) {
-        dateYmd = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
-      }
+      const extra = extractParticipantsAndTopic(rawText);
+      const participants = extra.participants.length ? extra.participants : slot.draft.participants || [];
+      const topic = extra.topic || slot.draft.description || null;
+      const title = extra.topic || extra.participants.length
+        ? buildAppointmentTitle({
+            baseNoun: slot.draft.title?.split(/ com | sobre | — /)[0] || "Compromisso",
+            participants,
+            topic,
+          })
+        : slot.draft.title;
 
-      if (!timeHm) {
-        return finalize(
-          "Desculpe, não consegui identificar o horário. Pode me informar em qual horário deseja agendar? Por exemplo: às 15 horas.",
-          "slot_retry_time",
-          { type: "slot_requested" },
-          true
-        );
-      }
-
-      const startAt = zonedPartsToUtcDate(
-        { ...dateYmd, ...timeHm },
-        timeZone
-      );
-      const durationMinutes = dt.durationMinutes || slot.draft.durationMinutes || 60;
-      const endAt = new Date(startAt.getTime() + durationMinutes * 60_000);
-      const participants =
-        extraInfo.participants.length > 0
-          ? extraInfo.participants
-          : slot.draft.participants || [];
-      const topic = extraInfo.topic || slot.draft.description || null;
-      const title =
-        slot.draft.title && topic
-          ? `${slot.draft.title} sobre ${topic}`
-          : slot.draft.title || "Reunião";
-
-      const [created] = await db
-        .insert(appointments)
-        .values({
-          userId: params.userId,
-          title,
-          description: topic ? capitalize(topic) : null,
-          startAt,
-          endAt,
-          durationMinutes,
-          location: extraInfo.location || slot.draft.location || null,
-          participants,
-          category: slot.draft.category || "reuniao",
-          reminderOffsets: defaultOffsets,
-          status: "scheduled",
-          source: params.inputMode,
-        })
-        .returning();
-
-      await scheduleAppointmentNotifications({
-        userId: params.userId,
-        appointmentId: created.id,
-        title: created.title,
-        startAt: created.startAt,
-        offsetsMinutes: defaultOffsets,
-      });
-
-      const whenStr = formatFriendlyDateTimePt(created.startAt, timeZone);
-
-      if (!topic) {
-        await updateContext(params.userId, {
-          lastAppointmentId: created.id,
-          pendingSlot: {
-            type: "update_appointment_topic",
-            missingField: "topic",
-            draft: {
-              appointmentId: created.id,
-              title: created.title,
-            },
-            createdAt: new Date().toISOString(),
-          },
-        });
-        return finalize(
-          `${created.title} agendada para ${whenStr}. Deseja adicionar algum assunto?`,
-          "appointment_created_ask_topic",
-          {
-            type: "appointment_created",
-            affectedIds: [created.id],
-            navigateTab: "agenda",
-          },
-          true
-        );
-      }
-
-      await updateContext(params.userId, {
-        lastAppointmentId: created.id,
-        pendingSlot: null,
-      });
-
-      return finalize(
-        `${created.title} agendada para ${whenStr}. Lembretes configurados automaticamente!`,
-        "appointment_created",
-        {
-          type: "appointment_created",
-          affectedIds: [created.id],
-          navigateTab: "agenda",
-        },
-        true
-      );
+      return scheduleAppointment({
+        ...slot.draft,
+        title,
+        description: topic ? capitalize(topic) : null,
+        durationMinutes: dt.durationMinutes || slot.draft.durationMinutes,
+        location: extra.location || slot.draft.location,
+        participants,
+      }, dateYmd, timeHm);
     }
   }
+
+  if (taskCommand !== null) return createTask(taskCommand);
+  if (shoppingRequested) return handleShoppingAddition(rawText);
 
   // =========================================================================
   // 3. GREETINGS & COURTESY
@@ -868,11 +872,8 @@ export async function processAssistantMessage(params: {
     ) &&
     /\b(lista|supermercado|compras|itens)\b/.test(norm)
   ) {
-    const list = await resolveShoppingList(
-      params.userId,
-      rawText,
-      ctx.lastShoppingListId
-    );
+    const list = resolveShoppingList(existingLists, rawText, ctx.lastShoppingListId);
+    if (!list) return shoppingListNotFound();
     await updateContext(params.userId, {
       pendingConfirmation: {
         action: "clear_shopping_list",
@@ -899,11 +900,8 @@ export async function processAssistantMessage(params: {
       norm
     )
   ) {
-    const list = await resolveShoppingList(
-      params.userId,
-      rawText,
-      ctx.lastShoppingListId
-    );
+    const list = resolveShoppingList(existingLists, rawText, ctx.lastShoppingListId);
+    if (!list) return shoppingListNotFound();
     const pendingItems = await db
       .select()
       .from(shoppingItems)
@@ -1009,11 +1007,8 @@ export async function processAssistantMessage(params: {
       )) ||
     /\b(o que preciso comprar|o que falta comprar)\b/.test(norm)
   ) {
-    const list = await resolveShoppingList(
-      params.userId,
-      rawText,
-      ctx.lastShoppingListId
-    );
+    const list = resolveShoppingList(existingLists, rawText, ctx.lastShoppingListId);
+    if (!list) return shoppingListNotFound();
     const items = await db
       .select()
       .from(shoppingItems)
@@ -1297,35 +1292,46 @@ export async function processAssistantMessage(params: {
     );
   }
 
-  // =========================================================================
-  // 10. ADD SHOPPING ITEMS (Explicit or Context-based like "Coloque também...")
-  // =========================================================================
-  const hasShoppingVerb =
-    /\b(adicione|adiciona|coloque|coloca|inclua|inclui|bote|bota|ponha|poe|põe|acrescente|acrescenta|anote|preciso comprar)\b/.test(
-      norm
+  function shoppingListNotFound() {
+    return finalize(
+      "Não encontrei uma lista com esse nome. Diga o nome de uma lista existente ou use Nova Lista na aba Supermercado.",
+      "shopping_list_not_found",
+      { type: "fallback", navigateTab: "compras" },
+      true
     );
-  const mentionsNonShoppingDomain =
-    /\b(tarefa|reuniao|consulta|agenda|compromisso|lembre|lembrete)\b/.test(norm);
-  const mentionsShoppingNoun =
-    /\b(supermercado|mercado|lista de compras|na lista|a lista|à lista|farmacia)\b/.test(
-      norm
-    );
-  const isImplicitShoppingAdd =
-    hasShoppingVerb && !mentionsNonShoppingDomain;
+  }
 
-  if ((hasShoppingVerb && mentionsShoppingNoun) || isImplicitShoppingAdd) {
-    const list = await resolveShoppingList(
-      params.userId,
-      rawText,
-      ctx.lastShoppingListId
-    );
-    const parsedItems = extractShoppingItemsFromSentence(rawText);
+  async function handleShoppingAddition(message: string, pendingListId?: number | null) {
+    const parsed = parseShoppingAddition(message, existingLists);
+    const list = parsed.hasNamedList
+      ? parsed.list
+      : pendingListId !== undefined
+        ? existingLists.find((entry) => entry.id === pendingListId)
+        : contextualShoppingList(existingLists, ctx.lastShoppingListId);
+    if (!list) {
+      if (ctx.pendingSlot?.type === "add_shopping_items") {
+        await updateContext(params.userId, { pendingSlot: null });
+      }
+      return shoppingListNotFound();
+    }
+    return addShoppingItems(list, parsed.items);
+  }
 
+  async function addShoppingItems(list: ShoppingListRow, parsedItems: ParsedShoppingItem[]) {
     if (parsedItems.length === 0) {
+      await updateContext(params.userId, {
+        lastShoppingListId: list.id,
+        pendingSlot: {
+          type: "add_shopping_items",
+          missingField: "items",
+          draft: { shoppingListId: list.id },
+          createdAt: new Date().toISOString(),
+        },
+      });
       return finalize(
-        `Qual produto você gostaria de adicionar à lista "${list.name}"?`,
+        `O que você quer adicionar à lista "${list.name}"? Por exemplo: dois litros de leite e pão.`,
         "shopping_item_missing",
-        { type: "slot_requested", navigateTab: "compras" },
+        { type: "slot_requested", navigateTab: "compras", details: { listId: list.id } },
         true
       );
     }
@@ -1341,8 +1347,7 @@ export async function processAssistantMessage(params: {
         )
       );
 
-    const addedIds: number[] = [];
-    const addedLabels: string[] = [];
+    const addedItems = new Map<number, string>();
 
     for (const parsed of parsedItems) {
       const duplicate = existingPending.find(
@@ -1350,21 +1355,17 @@ export async function processAssistantMessage(params: {
       );
 
       if (duplicate) {
-        const nextQty =
-          duplicate.unit === parsed.unit
-            ? duplicate.quantity + parsed.quantity
-            : duplicate.quantity + parsed.quantity;
         const [updated] = await db
           .update(shoppingItems)
           .set({
-            quantity: nextQty,
+            quantity: duplicate.quantity + parsed.quantity,
             unit: parsed.unit !== "un" ? parsed.unit : duplicate.unit,
             updatedAt: new Date(),
           })
           .where(eq(shoppingItems.id, duplicate.id))
           .returning();
-        addedIds.push(updated.id);
-        addedLabels.push(formatShoppingItemLine(updated));
+        Object.assign(duplicate, updated);
+        addedItems.set(updated.id, formatShoppingItemLine(updated));
       } else {
         const [created] = await db
           .insert(shoppingItems)
@@ -1380,24 +1381,21 @@ export async function processAssistantMessage(params: {
           })
           .returning();
         existingPending.push(created);
-        addedIds.push(created.id);
-        addedLabels.push(formatShoppingItemLine(created));
+        addedItems.set(created.id, formatShoppingItemLine(created));
       }
     }
 
-    await updateContext(params.userId, { lastShoppingListId: list.id });
+    await updateContext(params.userId, { lastShoppingListId: list.id, pendingSlot: null });
 
-    const replyText =
-      addedLabels.length === 1
-        ? `${capitalize(addedLabels[0])} adicionado à sua lista "${list.name}".`
-        : `Pronto! Os ${addedLabels.length} itens foram adicionados à sua lista "${list.name}": ${addedLabels.join(", ")}.`;
+    const addedLabels = [...addedItems.values()];
+    const replyText = `Adicionei à lista "${list.name}": ${addedLabels.join(", ")}.`;
 
     return finalize(
       replyText,
       "shopping_items_added",
       {
         type: "shopping_items_added",
-        affectedIds: addedIds,
+        affectedIds: [...addedItems.keys()],
         navigateTab: "compras",
         details: { listId: list.id, items: addedLabels },
       },
@@ -1405,54 +1403,47 @@ export async function processAssistantMessage(params: {
     );
   }
 
-  // =========================================================================
-  // 11. CREATE TASK / REMINDER
-  // =========================================================================
-  const isTaskIntent =
-    /\b(me lembre|lembre-me|lembre me|lembrar de|adicione como tarefa|adicionar tarefa|nova tarefa|criar tarefa|coloque como tarefa|tarefa)\b/.test(
-      norm
-    );
-
-  if (isTaskIntent) {
-    const dt = parsePortugueseDateTime(rawText, timeZone);
-    const nowParts = getLocalParts(new Date(), timeZone);
-
-    let title = rawText
-      .replace(
-        /^(?:por favor\s+)?(?:me\s+lembre\s+de|lembre-me\s+de|lembre\s+me\s+de|lembrar\s+de|adicione\s+como\s+tarefa|adicionar\s+como\s+tarefa|criar\s+tarefa|nova\s+tarefa)\s*/i,
-        ""
-      )
-      .trim();
-
-    // Strip trailing date/time expressions cleanly for a crisp task title
-    for (const expr of dt.matchedExpressions) {
-      const escaped = expr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      title = title.replace(new RegExp(`\\s*(?:para|na|no|em|às|as)?\\s*${escaped}`, "ig"), "");
-    }
-    title = title
-      .replace(/(?:^|\s)(?:para\s+)?(?:depois\s+de\s+amanh[ãa]|amanh[ãa]|hoje)(?=\s|$|[.,;!?])/gi, "")
-      .replace(/(?:^|\s)(?:de|da|pela|à|a)\s+(?:manh[ãa]|tarde|noite)(?=\s|$|[.,;!?])/gi, "")
-      .replace(/(?:^|\s)(?:na|no|em|para)\s+(?:segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado|domingo)(?:-feira)?(?=\s|$|[.,;!?])/gi, "")
-      .replace(/(?:^|\s)(?:[àa]s)\s+\d{1,2}(?:[:h]\d{0,2}|\s*horas?)?(?=\s|$|[.,;!?])/gi, "")
-      .replace(/\s+(?:na|no|em|para|às|as)\s*$/i, "")
-      .replace(/[.!?]+$/, "")
-      .trim();
-
-    if (!title || title.length < 2) {
-      title = "Lembrete pessoal";
-    }
-    title = capitalize(title);
-
-    let dueAt: Date | null = null;
-    if (dt.hasDate || dt.hasTime) {
-      const ymd = dt.dateYmd || {
-        year: nowParts.year,
-        month: nowParts.month,
-        day: nowParts.day,
-      };
-      const hm = dt.timeHm || { hour: 9, minute: 0 };
+  async function createTask(body: string, draftDueAtIso?: string) {
+    const dt = parsePortugueseDateTime(body, timeZone);
+    let dueAt = draftDueAtIso ? new Date(draftDueAtIso) : null;
+    if (dt.dateYmd || dt.timeHm) {
+      const base = getLocalParts(dueAt || new Date(), timeZone);
+      const ymd = dt.dateYmd || { year: base.year, month: base.month, day: base.day };
+      const hm = dt.timeHm || (dueAt ? { hour: base.hour, minute: base.minute } : { hour: 9, minute: 0 });
       dueAt = zonedPartsToUtcDate({ ...ymd, ...hm }, timeZone);
     }
+
+    // Parsed date/time expressions are accentless; remove them without changing
+    // the original spelling of the task (e.g. "Relatório" and "às quinze horas").
+    let title = body.normalize("NFD");
+    for (const expr of dt.matchedExpressions) {
+      const escaped = expr.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const withAccents = escaped.replace(/[a-z]/g, "$&\\p{M}*");
+      title = title.replace(new RegExp(`(?:^|\\s+)(?:(?:para|na|no|em)\\s+)?${withAccents}(?=\\s|[.,;!?]|$)`, "giu"), "");
+    }
+    title = title.normalize("NFC")
+      .replace(/(?:^|\s)(?:de|da|pela|à|a)\s+(?:manh[ãa]|tarde|noite)(?=\s|$|[.,;!?])/gi, "")
+      .replace(/^[\s,:;.!?-]+|[\s,:;.!?-]+$/g, "")
+      .replace(/\s+(?:na|no|em|para|às|as)\s*$/i, "")
+      .trim();
+
+    if (title.length < 2 || /^(?:(?:a|uma|nova)\s+)?tarefa$|^(?:adicionar|sim|ok|isso|claro|pode ser)$/.test(normalizeText(title))) {
+      await updateContext(params.userId, {
+        pendingSlot: {
+          type: "create_task",
+          missingField: "title",
+          draft: { dueAtIso: dueAt?.toISOString() },
+          createdAt: new Date().toISOString(),
+        },
+      });
+      return finalize(
+        "Qual tarefa você quer adicionar? Por exemplo: enviar o relatório amanhã.",
+        "task_title_missing",
+        { type: "slot_requested", navigateTab: "tarefas" },
+        true
+      );
+    }
+    title = capitalize(title);
 
     const taskCategory: "pessoal" | "profissional" =
       /\b(relatorio|relatório|trabalho|empresa|projeto|cliente|email|e-mail|reuniao|sistema|chefe|escritorio)\b/.test(
@@ -1492,7 +1483,7 @@ export async function processAssistantMessage(params: {
       });
     }
 
-    await updateContext(params.userId, { lastTaskId: createdTask.id });
+    await updateContext(params.userId, { lastTaskId: createdTask.id, pendingSlot: null });
 
     const whenLabel = dueAt
       ? ` para ${formatFriendlyDateTimePt(dueAt, timeZone)}`
@@ -1512,144 +1503,24 @@ export async function processAssistantMessage(params: {
   // =========================================================================
   // 12. CREATE APPOINTMENT / MEETING / CONSULTATION
   // =========================================================================
-  const isAppointmentIntent =
+  const isAppointmentRequest =
     /\b(agende|agendar|marque|marcar|tenho uma|tenho um|coloque na minha agenda|colocar na agenda|registre na agenda|nova reuniao|novo compromisso)\b/.test(
       norm
-    ) ||
-    (/\b(reuniao|consulta|exame|entrevista|compromisso)\b/.test(norm) &&
-      (parsePortugueseDateTime(rawText, timeZone).hasDate ||
-        parsePortugueseDateTime(rawText, timeZone).hasTime));
-
-  if (isAppointmentIntent) {
-    const dt = parsePortugueseDateTime(rawText, timeZone);
-    const info = extractParticipantsAndTopic(rawText);
-    const title = buildAppointmentTitle({
-      baseNoun: info.baseNoun,
-      participants: info.participants,
-      topic: info.topic,
-    });
-    const nowParts = getLocalParts(new Date(), timeZone);
-
-    // Slot-filling: Missing time -> ask user naturally
-    if (!dt.hasTime || !dt.timeHm) {
-      const targetYmd = dt.dateYmd || {
-        year: nowParts.year,
-        month: nowParts.month,
-        day: nowParts.day,
-      };
-      const dateIso = `${targetYmd.year}-${String(targetYmd.month).padStart(
-        2,
-        "0"
-      )}-${String(targetYmd.day).padStart(2, "0")}`;
-
-      await updateContext(params.userId, {
-        pendingSlot: {
-          type: "create_appointment",
-          missingField: "time",
-          draft: {
-            title,
-            description: info.topic ? capitalize(info.topic) : null,
-            dateIso,
-            durationMinutes: dt.durationMinutes || 60,
-            location: info.location,
-            participants: info.participants,
-            category: info.category,
-          },
-          createdAt: new Date().toISOString(),
-        },
-      });
-
-      return finalize(
-        "Claro! Qual horário você deseja?",
-        "appointment_ask_time",
-        { type: "slot_requested", navigateTab: "agenda" },
-        true
-      );
-    }
-
-    // Slot-filling: Has time, missing date -> assume today if later, or ask date if vague
-    const targetYmd = dt.dateYmd || {
-      year: nowParts.year,
-      month: nowParts.month,
-      day: nowParts.day,
-    };
-    const startAt = zonedPartsToUtcDate(
-      { ...targetYmd, ...dt.timeHm },
-      timeZone
     );
-    const durationMinutes = dt.durationMinutes || 60;
-    const endAt = new Date(startAt.getTime() + durationMinutes * 60_000);
 
-    const [created] = await db
-      .insert(appointments)
-      .values({
-        userId: params.userId,
-        title,
+  if (isAppointmentRequest || /\b(reuniao|consulta|exame|entrevista|compromisso)\b/.test(norm)) {
+    const dt = parsePortugueseDateTime(rawText, timeZone);
+    if (isAppointmentRequest || dt.hasDate || dt.hasTime) {
+      const info = extractParticipantsAndTopic(rawText);
+      return scheduleAppointment({
+        title: buildAppointmentTitle(info),
         description: info.topic ? capitalize(info.topic) : null,
-        startAt,
-        endAt,
-        durationMinutes,
+        durationMinutes: dt.durationMinutes || 60,
         location: info.location,
         participants: info.participants,
         category: info.category,
-        reminderOffsets: defaultOffsets,
-        status: "scheduled",
-        source: params.inputMode,
-      })
-      .returning();
-
-    await scheduleAppointmentNotifications({
-      userId: params.userId,
-      appointmentId: created.id,
-      title: created.title,
-      startAt: created.startAt,
-      offsetsMinutes: defaultOffsets,
-    });
-
-    const whenStr = formatFriendlyDateTimePt(created.startAt, timeZone);
-
-    // If user didn't mention a topic on a meeting, politely ask if they want to specify subject
-    if (!info.topic && info.category === "reuniao") {
-      await updateContext(params.userId, {
-        lastAppointmentId: created.id,
-        pendingSlot: {
-          type: "update_appointment_topic",
-          missingField: "topic",
-          draft: {
-            appointmentId: created.id,
-            title: created.title,
-          },
-          createdAt: new Date().toISOString(),
-        },
-      });
-
-      return finalize(
-        `Perfeito! Qual será o assunto da reunião?`,
-        "appointment_created_ask_topic",
-        {
-          type: "appointment_created",
-          affectedIds: [created.id],
-          navigateTab: "agenda",
-        },
-        true
-      );
+      }, getAppointmentDate(dt), dt.timeHm);
     }
-
-    await updateContext(params.userId, {
-      lastAppointmentId: created.id,
-      pendingSlot: null,
-    });
-
-    return finalize(
-      `${created.title} agendada para ${whenStr}. Lembretes automáticos configurados!`,
-      "appointment_created",
-      {
-        type: "appointment_created",
-        affectedIds: [created.id],
-        navigateTab: "agenda",
-      },
-      true
-    );
   }
 
   // =========================================================================

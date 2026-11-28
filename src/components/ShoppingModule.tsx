@@ -17,6 +17,7 @@ import type { ShoppingItem, ShoppingList } from "@/types/app";
 interface ShoppingModuleProps {
   lists: ShoppingList[];
   items: ShoppingItem[];
+  initialListId?: number;
   onRefresh: () => Promise<void>;
 }
 
@@ -38,10 +39,11 @@ function formatQty(qty: number, unit: string) {
 export function ShoppingModule({
   lists,
   items,
+  initialListId,
   onRefresh,
 }: ShoppingModuleProps) {
   const [activeListId, setActiveListId] = useState<number>(
-    () => lists.find((l) => l.isDefault)?.id || lists[0]?.id || 0
+    () => initialListId ?? lists.find((l) => l.isDefault)?.id ?? lists[0]?.id ?? 0
   );
   const [quickInput, setQuickInput] = useState("");
   const [adding, setAdding] = useState(false);

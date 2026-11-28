@@ -58,6 +58,7 @@ export function DashboardWorkspace({
     initialCapabilities
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>("inicio");
+  const [assistantListId, setAssistantListId] = useState<number>();
 
   // Live clock
   const [nowDate, setNowDate] = useState<Date>(() => new Date());
@@ -155,17 +156,6 @@ export function DashboardWorkspace({
     ) {
       const newest = data.newlyDispatched[0] as NotificationItem;
       setToastNotif(newest);
-      if (
-        typeof window !== "undefined" &&
-        "Notification" in window &&
-        Notification.permission === "granted" &&
-        data.pushDeviceCount === 0
-      ) {
-        new Notification(newest.title, {
-          body: newest.message,
-          icon: "/icons/icon-192.png",
-        });
-      }
     }
   }, []);
 
@@ -619,7 +609,10 @@ export function DashboardWorkspace({
                 turns={turns}
                 onTurnsUpdated={setTurns}
                 onDataMutated={refreshAllData}
-                onNavigateTab={setActiveTab}
+                onNavigateTab={(tab, listId) => {
+                  if (tab === "compras") setAssistantListId(listId);
+                  setActiveTab(tab);
+                }}
               />
 
               {/* Quick Module Shortcuts */}
@@ -966,6 +959,7 @@ export function DashboardWorkspace({
             <ShoppingModule
               lists={shoppingLists}
               items={shoppingItems}
+              initialListId={assistantListId}
               onRefresh={refreshAllData}
             />
           )}

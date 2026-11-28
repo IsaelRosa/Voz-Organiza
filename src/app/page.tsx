@@ -1,5 +1,6 @@
 import { getSessionUser } from "@/lib/auth";
 import { getExternalMessagingStatus } from "@/lib/messaging";
+import { requiresSignupCode } from "@/lib/signup-policy";
 import { AppClientShell } from "@/components/AppClientShell";
 import type { AppUser } from "@/types/app";
 
@@ -35,6 +36,7 @@ export default async function HomePage() {
     <AppClientShell
       initialUser={initialUser}
       initialCapabilities={initialCapabilities}
+      signupProtected={requiresSignupCode()}
     />
   );
 }

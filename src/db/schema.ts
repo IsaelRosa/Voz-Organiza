@@ -7,13 +7,16 @@ import {
   timestamp,
   jsonb,
   doublePrecision,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 export interface PendingSlotState {
-  type: "create_appointment" | "update_appointment_topic" | "create_task";
-  missingField: "time" | "date" | "topic" | "title";
+  type: "create_appointment" | "update_appointment_topic" | "create_task" | "add_shopping_items";
+  missingField: "time" | "date" | "topic" | "title" | "items";
   draft: {
     appointmentId?: number;
+    shoppingListId?: number;
+    dueAtIso?: string;
     title?: string;
     description?: string | null;
     dateIso?: string;
@@ -170,6 +173,21 @@ export const pushSubscriptions = pgTable("push_subscriptions", {
   auth: text("auth").notNull(),
   userAgent: text("user_agent"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const telegramConnections = pgTable("telegram_connections", {
+  userId: integer("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  botId: text("bot_id").notNull(),
+  chatId: text("chat_id").notNull(),
+  linkedAt: timestamp("linked_at", { withTimezone: true }).defaultNow().notNull(),
+  lastTestAt: timestamp("last_test_at", { withTimezone: true }),
+}, (table) => [uniqueIndex("telegram_connection_bot_chat_unique").on(table.botId, table.chatId)]);
+
+export const telegramLinkCodes = pgTable("telegram_link_codes", {
+  userId: integer("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  botId: text("bot_id").notNull(),
+  codeHash: text("code_hash").notNull().unique(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
 });
 
 export const notifications = pgTable("notifications", {

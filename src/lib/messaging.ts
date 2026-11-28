@@ -1,194 +1,148 @@
+type MessagingChannel = "whatsapp" | "sms";
+
 export interface ExternalMessagingResult {
-  channel: "whatsapp" | "sms";
-  delivered: boolean;
+  channel: MessagingChannel;
+  accepted: boolean;
   provider: "twilio" | "meta-whatsapp" | "unconfigured";
   detail: string;
 }
 
-export function getExternalMessagingStatus() {
-  const twilioConfigured = Boolean(
-    process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN
-  );
-  const twilioSmsReady = Boolean(twilioConfigured && process.env.TWILIO_SMS_FROM);
-  const twilioWhatsappReady = Boolean(
-    twilioConfigured && process.env.TWILIO_WHATSAPP_FROM
-  );
-  const metaWhatsappReady = Boolean(
-    process.env.WHATSAPP_CLOUD_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
-  );
-
-  return {
-    whatsappAvailable: twilioWhatsappReady || metaWhatsappReady,
-    smsAvailable: twilioSmsReady,
-    providers: {
-      twilioSms: twilioSmsReady,
-      twilioWhatsapp: twilioWhatsappReady,
-      metaWhatsapp: metaWhatsappReady,
-    },
-  };
+function normalizePhone(phone: string): string | null {
+  if (!/^[+\d\s().-]+$/.test(phone.trim())) return null;
+  const digits = phone.replace(/[^\d+]/g, "");
+  const normalized = digits.startsWith("+")
+    ? digits
+    : /^\d{10,11}$/.test(digits) ? `+55${digits}` : `+${digits}`;
+  return /^\+[1-9]\d{7,14}$/.test(normalized) ? normalized : null;
 }
 
-function normalizePhone(phone: string): string {
-  const digits = phone.replace(/[^\d+]/g, "");
-  if (digits.startsWith("+")) return digits;
-  // Default Brazil country code if 10 or 11 digits provided
-  if (digits.length === 10 || digits.length === 11) {
-    return `+55${digits}`;
-  }
-  return `+${digits}`;
+function allowedWhatsappRecipients() {
+  return (process.env.WHATSAPP_ALLOWED_RECIPIENTS || "").split(",").flatMap((entry) => {
+    const [rawEmail = "", rawPhone = ""] = entry.split("=");
+    const email = rawEmail.trim().toLowerCase();
+    const phone = normalizePhone(rawPhone);
+    return email.includes("@") && phone ? [{ email, phone }] : [];
+  });
+}
+
+function metaWhatsappConfig() {
+  const token = process.env.WHATSAPP_CLOUD_TOKEN?.trim();
+  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  const template = process.env.WHATSAPP_TEMPLATE_NAME?.trim();
+  const language = process.env.WHATSAPP_TEMPLATE_LANGUAGE?.trim() || "pt_BR";
+  const version = process.env.WHATSAPP_GRAPH_API_VERSION?.trim() || "v27.0";
+  if (!token || !phoneId || !/^\d+$/.test(phoneId) || !template ||
+      !/^[a-z0-9_]+$/.test(template) || !/^v\d+\.\d+$/.test(version)) return null;
+  return { token, phoneId, template, language, version };
+}
+
+function twilioCredentials() {
+  const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
+  const token = process.env.TWILIO_AUTH_TOKEN?.trim();
+  return sid && token ? { sid, token } : null;
+}
+
+function twilioWhatsappConfig() {
+  const credentials = twilioCredentials();
+  const from = normalizePhone((process.env.TWILIO_WHATSAPP_FROM || "").trim().replace(/^whatsapp:/i, ""));
+  const contentSid = process.env.TWILIO_WHATSAPP_CONTENT_SID?.trim();
+  if (!credentials || !from || !contentSid || !/^HX[0-9a-f]{32}$/i.test(contentSid)) return null;
+  return { ...credentials, from, contentSid };
+}
+
+export function getExternalMessagingStatus() {
+  const hasAllowedRecipients = allowedWhatsappRecipients().length > 0;
+  const metaWhatsapp = hasAllowedRecipients && Boolean(metaWhatsappConfig());
+  const twilioWhatsapp = hasAllowedRecipients && Boolean(twilioWhatsappConfig());
+  const twilioSms = Boolean(twilioCredentials() && process.env.TWILIO_SMS_FROM?.trim());
+  return {
+    whatsappAvailable: metaWhatsapp || twilioWhatsapp,
+    smsAvailable: twilioSms,
+    providers: { twilioSms, twilioWhatsapp, metaWhatsapp },
+  };
 }
 
 export async function sendExternalMessage(params: {
-  channel: "whatsapp" | "sms";
   to: string;
   body: string;
-}): Promise<ExternalMessagingResult> {
+} & ({ channel: "sms" } | { channel: "whatsapp"; accountEmail: string })): Promise<ExternalMessagingResult> {
+  const { channel } = params;
+  const reject = (detail: string): ExternalMessagingResult => ({ channel, accepted: false, provider: "unconfigured", detail });
   const to = normalizePhone(params.to);
+  if (!to) return reject("Número inválido; informe o telefone com DDD ou código do país.");
 
   if (params.channel === "whatsapp") {
-    const metaToken = process.env.WHATSAPP_CLOUD_TOKEN;
-    const metaPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-
-    if (metaToken && metaPhoneId) {
-      try {
-        const res = await fetch(
-          `https://graph.facebook.com/v20.0/${metaPhoneId}/messages`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${metaToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              messaging_product: "whatsapp",
-              to: to.replace("+", ""),
-              type: "text",
-              text: { body: params.body },
-            }),
-          }
-        );
-
-        if (res.ok) {
-          return {
-            channel: "whatsapp",
-            delivered: true,
-            provider: "meta-whatsapp",
-            detail: "Enviado via Meta WhatsApp Cloud API",
-          };
-        }
-        const errText = await res.text();
-        return {
-          channel: "whatsapp",
-          delivered: false,
-          provider: "meta-whatsapp",
-          detail: `Erro Meta API: ${errText.slice(0, 180)}`,
-        };
-      } catch (err) {
-        return {
-          channel: "whatsapp",
-          delivered: false,
-          provider: "meta-whatsapp",
-          detail: `Exceção Meta API: ${err instanceof Error ? err.message : "desconhecido"}`,
-        };
-      }
+    const email = params.accountEmail.trim().toLowerCase();
+    if (!allowedWhatsappRecipients().some((recipient) => recipient.email === email && recipient.phone === to)) {
+      return reject("WhatsApp não autorizado para este cadastro e número no servidor.");
     }
 
-    const sid = process.env.TWILIO_ACCOUNT_SID;
-    const token = process.env.TWILIO_AUTH_TOKEN;
-    const waFrom = process.env.TWILIO_WHATSAPP_FROM;
-
-    if (sid && token && waFrom) {
-      return sendViaTwilio({
-        sid,
-        token,
-        from: waFrom.startsWith("whatsapp:") ? waFrom : `whatsapp:${waFrom}`,
-        to: `whatsapp:${to}`,
-        body: params.body,
-        channel: "whatsapp",
+    // Scheduled messages may be outside the 24-hour service window.
+    const text = params.body.replace(/\s+/g, " ").trim();
+    const meta = metaWhatsappConfig();
+    if (meta) {
+      return submitMessage("whatsapp", "meta-whatsapp", `https://graph.facebook.com/${meta.version}/${meta.phoneId}/messages`, {
+        headers: { Authorization: `Bearer ${meta.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: to.slice(1),
+          type: "template",
+          template: {
+            name: meta.template,
+            language: { code: meta.language },
+            components: [{ type: "body", parameters: [{ type: "text", text }] }],
+          },
+        }),
       });
     }
 
-    return {
-      channel: "whatsapp",
-      delivered: false,
-      provider: "unconfigured",
-      detail:
-        "Integração WhatsApp aguardando credenciais (TWILIO_WHATSAPP_FROM ou WHATSAPP_CLOUD_TOKEN) no servidor.",
-    };
+    const twilio = twilioWhatsappConfig();
+    if (!twilio) return reject("WhatsApp aguardando um remetente e um modelo aprovado no servidor.");
+    return sendViaTwilio(channel, twilio, new URLSearchParams({
+      From: `whatsapp:${twilio.from}`,
+      To: `whatsapp:${to}`,
+      ContentSid: twilio.contentSid,
+      ContentVariables: JSON.stringify({ "1": text }),
+    }));
   }
 
-  // SMS
-  const sid = process.env.TWILIO_ACCOUNT_SID;
-  const token = process.env.TWILIO_AUTH_TOKEN;
-  const smsFrom = process.env.TWILIO_SMS_FROM;
-
-  if (sid && token && smsFrom) {
-    return sendViaTwilio({
-      sid,
-      token,
-      from: smsFrom,
-      to,
-      body: params.body,
-      channel: "sms",
-    });
-  }
-
-  return {
-    channel: "sms",
-    delivered: false,
-    provider: "unconfigured",
-    detail:
-      "Integração SMS aguardando credenciais (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN e TWILIO_SMS_FROM) no servidor.",
-  };
+  const credentials = twilioCredentials();
+  const from = process.env.TWILIO_SMS_FROM?.trim();
+  if (!credentials || !from) return reject("Integração SMS aguardando configuração da Twilio.");
+  return sendViaTwilio(channel, credentials, new URLSearchParams({ From: from, To: to, Body: params.body }));
 }
 
-async function sendViaTwilio(params: {
-  sid: string;
-  token: string;
-  from: string;
-  to: string;
-  body: string;
-  channel: "whatsapp" | "sms";
-}): Promise<ExternalMessagingResult> {
+function sendViaTwilio(channel: MessagingChannel, credentials: { sid: string; token: string }, form: URLSearchParams) {
+  const auth = Buffer.from(`${credentials.sid}:${credentials.token}`).toString("base64");
+  return submitMessage(channel, "twilio", `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(credentials.sid)}/Messages.json`, {
+    headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
+    body: form,
+  });
+}
+
+async function submitMessage(
+  channel: MessagingChannel,
+  provider: "twilio" | "meta-whatsapp",
+  url: string,
+  payload: Pick<RequestInit, "headers" | "body">
+): Promise<ExternalMessagingResult> {
+  const label = provider === "twilio" ? "Twilio" : "Meta";
   try {
-    const auth = Buffer.from(`${params.sid}:${params.token}`).toString("base64");
-    const form = new URLSearchParams({
-      From: params.from,
-      To: params.to,
-      Body: params.body,
+    const response = await fetch(url, {
+      ...payload,
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
     });
-    const res = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${params.sid}/Messages.json`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Basic ${auth}`,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: form.toString(),
-      }
-    );
-    if (res.ok) {
-      return {
-        channel: params.channel,
-        delivered: true,
-        provider: "twilio",
-        detail: `Enviado via Twilio (${params.channel})`,
-      };
-    }
-    const errText = await res.text();
     return {
-      channel: params.channel,
-      delivered: false,
-      provider: "twilio",
-      detail: `Erro Twilio: ${errText.slice(0, 180)}`,
+      channel,
+      provider,
+      accepted: response.ok,
+      // The HTTP response only proves acceptance, not delivery to the device.
+      detail: response.ok ? `Aceito para envio via ${label}.` : `${label} recusou o envio (HTTP ${response.status}).`,
     };
-  } catch (err) {
-    return {
-      channel: params.channel,
-      delivered: false,
-      provider: "twilio",
-      detail: `Exceção Twilio: ${err instanceof Error ? err.message : "desconhecido"}`,
-    };
+  } catch {
+    return { channel, provider, accepted: false, detail: `Não foi possível confirmar o envio via ${label}.` };
   }
 }

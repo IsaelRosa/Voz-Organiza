@@ -16,13 +16,15 @@ import {
 
 interface AuthViewProps {
   onAuthenticated: () => void;
+  signupProtected: boolean;
 }
 
-export function AuthView({ onAuthenticated }: AuthViewProps) {
+export function AuthView({ onAuthenticated, signupProtected }: AuthViewProps) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [signupCode, setSignupCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -34,8 +36,9 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
     try {
       const endpoint =
         mode === "login" ? "/api/auth/login" : "/api/auth/register";
-      const payload =
-        mode === "login" ? { email, password } : { name, email, password };
+      const payload = mode === "login"
+        ? { email, password }
+        : { name, email, password, ...(signupProtected ? { signupCode } : {}) };
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -237,14 +240,31 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                   <input
                     type="password"
                     required
-                    minLength={6}
+                    minLength={mode === "register" && signupProtected ? 12 : 6}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Mínimo 6 caracteres"
+                    placeholder={mode === "register" && signupProtected ? "Mínimo 12 caracteres" : "Sua senha"}
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 py-3 pl-10 pr-4 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-500/10 dark:border-slate-700 dark:bg-slate-800/70 dark:text-white dark:focus:bg-slate-800"
                   />
                 </div>
               </div>
+
+              {mode === "register" && signupProtected && (
+                <div>
+                  <label htmlFor="signup-code" className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Código de cadastro
+                  </label>
+                  <input
+                    id="signup-code"
+                    type="password"
+                    autoComplete="off"
+                    required
+                    value={signupCode}
+                    onChange={(e) => setSignupCode(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 dark:border-slate-700 dark:bg-slate-800/70 dark:text-white"
+                  />
+                </div>
+              )}
 
               {error && (
                 <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
@@ -268,27 +288,31 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
               </button>
             </form>
 
-            <div className="my-5 flex items-center gap-3">
-              <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-              <span className="text-xs font-medium text-slate-400">
-                ou experimente agora
-              </span>
-              <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-            </div>
+            {!signupProtected && (
+              <>
+                <div className="my-5 flex items-center gap-3">
+                  <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                  <span className="text-xs font-medium text-slate-400">
+                    ou experimente agora
+                  </span>
+                  <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                </div>
 
-            <button
-              type="button"
-              onClick={handleDemoLogin}
-              disabled={demoLoading}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-sm font-semibold text-blue-700 transition hover:bg-blue-100/80 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:bg-blue-900/50"
-            >
-              {demoLoading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-              )}
-              Entrar na Conta Demo (com dados de exemplo)
-            </button>
+                <button
+                  type="button"
+                  onClick={handleDemoLogin}
+                  disabled={demoLoading}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-sm font-semibold text-blue-700 transition hover:bg-blue-100/80 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                >
+                  {demoLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400" />
+                  )}
+                  Entrar na Conta Demo (com dados de exemplo)
+                </button>
+              </>
+            )}
 
             <p className="mt-4 text-center text-xs text-slate-400">
               Seus compromissos, tarefas e listas são salvos com segurança no

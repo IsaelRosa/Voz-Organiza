@@ -91,6 +91,7 @@ export interface ConversationTurn {
     type?: string;
     navigateTab?: ActiveTab;
     affectedIds?: number[];
+    details?: Record<string, unknown>;
   } | null;
   createdAt: string;
 }

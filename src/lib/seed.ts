@@ -17,8 +17,7 @@ import {
   zonedPartsToUtcDate,
 } from "@/lib/datetime-pt";
 import { scheduleAppointmentNotifications } from "@/lib/notifications";
-
-export const DEMO_EMAIL = "maria.demo@vozorganiza.app";
+import { DEMO_EMAIL } from "@/lib/demo-account";
 
 export async function ensureDemoUser() {
   const existing = await db

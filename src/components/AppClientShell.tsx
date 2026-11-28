@@ -8,11 +8,13 @@ import type { AppUser, ServerCapabilities } from "@/types/app";
 interface AppClientShellProps {
   initialUser: AppUser | null;
   initialCapabilities: ServerCapabilities | null;
+  signupProtected: boolean;
 }
 
 export function AppClientShell({
   initialUser,
   initialCapabilities,
+  signupProtected,
 }: AppClientShellProps) {
   const [user, setUser] = useState<AppUser | null>(initialUser);
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(
@@ -34,7 +36,7 @@ export function AppClientShell({
   }
 
   if (!user) {
-    return <AuthView onAuthenticated={handleAuthenticated} />;
+    return <AuthView onAuthenticated={handleAuthenticated} signupProtected={signupProtected} />;
   }
 
   return (

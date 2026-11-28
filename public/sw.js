@@ -1,5 +1,5 @@
-const CACHE_NAME = "voz-organiza-v1";
-const STATIC_ASSETS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
+const CACHE_NAME = "voz-organiza-static-v2";
+const STATIC_ASSETS = ["/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -16,7 +16,7 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          if (key.startsWith("voz-organiza-") && key !== CACHE_NAME) {
             return caches.delete(key);
           }
           return undefined;
@@ -31,23 +31,12 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
 
-  // Never cache API routes
-  if (url.pathname.startsWith("/api/")) return;
-
-  if (event.request.mode === "navigate") {
-    event.respondWith(
-      fetch(event.request).catch(() => caches.match("/") || Response.error())
-    );
-    return;
-  }
-
-  event.respondWith(
-    caches.match(event.request).then(
-      (cached) =>
-        cached ||
-        fetch(event.request).catch(() => new Response("", { status: 503 }))
-    )
-  );
+  if (url.origin !== self.location.origin) return;
+  // Only static PWA assets are cached. Do not keep account pages on the device.
+  if (!STATIC_ASSETS.includes(url.pathname)) return;
+  event.respondWith(caches.open(CACHE_NAME).then(async (cache) =>
+    (await cache.match(event.request)) || fetch(event.request)
+  ));
 });
 
 self.addEventListener("push", (event) => {

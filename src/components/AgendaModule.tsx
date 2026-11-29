@@ -16,6 +16,7 @@ import {
   X,
   Bell,
 } from "lucide-react";
+import { planReminderTimes } from "@/lib/reminder-schedule";
 import type { AppointmentItem } from "@/types/app";
 
 interface AgendaModuleProps {
@@ -105,6 +106,9 @@ export function AgendaModule({
   );
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const draftStartAt = dateStr && timeStr ? new Date(`${dateStr}T${timeStr}:00`) : null;
+  const selectedReminderTimesPassed = draftStartAt && draftStartAt > now && reminderOffsets.length > 0
+    && planReminderTimes(draftStartAt, reminderOffsets, now).length === 0;
 
   function openNewModal(prefillDate?: string) {
     setEditingAppt(null);
@@ -670,7 +674,7 @@ export function AgendaModule({
                       )}
                       <span className="inline-flex items-center gap-1">
                         <Bell className="h-3.5 w-3.5 text-amber-500" />
-                        {appt.reminderOffsets?.length || 0} lembrete(s)
+                        {appt.reminderOffsets?.length || 0} horário(s) de aviso
                       </span>
                     </div>
                   </div>
@@ -850,6 +854,11 @@ export function AgendaModule({
                     );
                   })}
                 </div>
+                {selectedReminderTimesPassed && (
+                  <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+                    As antecedências selecionadas já passaram. Marque <strong>Na hora</strong> para programar um aviso no início.
+                  </p>
+                )}
               </div>
 
               {formError && (

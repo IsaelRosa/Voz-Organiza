@@ -27,6 +27,7 @@ import {
   scheduleAppointmentNotifications,
   scheduleTaskNotifications,
 } from "@/lib/notifications";
+import { planAssistantAppointmentOffsets } from "@/lib/reminder-schedule";
 import {
   extractShoppingItemsFromSentence,
   extractTargetListName,
@@ -436,6 +437,7 @@ export async function processAssistantMessage(params: {
     }
 
     const startAt = zonedPartsToUtcDate({ ...dateYmd, ...timeHm }, timeZone);
+    const { offsetsMinutes, fallbackAtStart } = planAssistantAppointmentOffsets(startAt, defaultOffsets, new Date());
     const durationMinutes = draft.durationMinutes || 60;
     const [created] = await db
       .insert(appointments)
@@ -449,18 +451,18 @@ export async function processAssistantMessage(params: {
         location: draft.location || null,
         participants: draft.participants || [],
         category: draft.category || "geral",
-        reminderOffsets: defaultOffsets,
+        reminderOffsets: offsetsMinutes,
         status: "scheduled",
         source: params.inputMode,
       })
       .returning();
 
-    await scheduleAppointmentNotifications({
+    const scheduledReminders = await scheduleAppointmentNotifications({
       userId: params.userId,
       appointmentId: created.id,
       title: created.title,
       startAt: created.startAt,
-      offsetsMinutes: defaultOffsets,
+      offsetsMinutes,
     });
 
     const askTopic = !draft.description && draft.category === "reuniao";
@@ -477,8 +479,13 @@ export async function processAssistantMessage(params: {
     });
 
     const confirmation = `Agendei: ${created.title}, ${formatFriendlyDateTimePt(created.startAt, timeZone)}.`;
+    const reminderStatus = scheduledReminders === 0
+      ? "Nenhum lembrete foi programado para esse horário."
+      : fallbackAtStart
+        ? "Os horários de aviso antecipado já passaram. Programei um lembrete na hora do compromisso."
+        : scheduledReminders === 1 ? "1 lembrete programado." : `${scheduledReminders} lembretes programados.`;
     return finalize(
-      `${confirmation} ${askTopic ? "Quer adicionar um assunto?" : "Lembretes automáticos configurados!"}`,
+      `${confirmation} ${reminderStatus}${askTopic ? " Quer adicionar um assunto?" : ""}`,
       askTopic ? "appointment_created_ask_topic" : "appointment_created",
       { type: "appointment_created", affectedIds: [created.id], navigateTab: "agenda" },
       true

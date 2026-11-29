@@ -13,6 +13,7 @@ import {
 } from "@/db/schema";
 import { sendExternalMessage } from "@/lib/messaging";
 import { isSupportedPushEndpoint } from "@/lib/push-endpoint";
+import { planReminderTimes } from "@/lib/reminder-schedule";
 import { getTelegramConfig, sendTelegramMessage } from "@/lib/telegram";
 import { getTelegramConnection } from "@/lib/telegram-connections";
 
@@ -134,40 +135,26 @@ export async function scheduleAppointmentNotifications(params: {
       )
     );
 
-  const now = new Date();
-  const uniqueOffsets = Array.from(
-    new Set(params.offsetsMinutes.filter((n) => Number.isFinite(n) && n >= 0))
-  ).sort((a, b) => b - a);
-
-  const rows = uniqueOffsets
-    .map((offset) => {
-      const scheduledFor = new Date(
-        params.startAt.getTime() - offset * 60 * 1000
-      );
-      if (scheduledFor.getTime() <= now.getTime() - 60_000) {
-        return null;
-      }
-      const { notifTitle, notifMessage } = buildAppointmentReminderText(
-        params.title,
-        offset
-      );
-      return {
-        userId: params.userId,
-        entityType: "appointment",
-        entityId: params.appointmentId,
-        offsetMinutes: offset,
-        title: notifTitle,
-        message: notifMessage,
-        scheduledFor,
-        channel: "push",
-        deliveryStatus: "scheduled",
-      };
-    })
-    .filter((r): r is NonNullable<typeof r> => r !== null);
+  const schedule = planReminderTimes(params.startAt, params.offsetsMinutes, new Date());
+  const rows = schedule.map(({ offsetMinutes, scheduledFor }) => {
+    const { notifTitle, notifMessage } = buildAppointmentReminderText(params.title, offsetMinutes);
+    return {
+      userId: params.userId,
+      entityType: "appointment",
+      entityId: params.appointmentId,
+      offsetMinutes,
+      title: notifTitle,
+      message: notifMessage,
+      scheduledFor,
+      channel: "push",
+      deliveryStatus: "scheduled",
+    };
+  });
 
   if (rows.length > 0) {
     await db.insert(notifications).values(rows);
   }
+  return rows.length;
 }
 
 export async function cancelEntityNotifications(

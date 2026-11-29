@@ -11,7 +11,7 @@ Aplicativo web full-stack e instalável (**PWA**) que funciona como uma **secret
 2. **Módulo de Agendamentos e Compromissos**:
    - Calendário mensal interativo, filtros por Hoje / Esta Semana / Este Mês / Todos, busca por compromissos antigos e futuros, participantes, local, duração e lembretes personalizados.
 3. **Sistema Inteligente de Notificações**:
-   - Agendamento automático de avisos (**1 dia antes**, **1 hora antes**, **15 minutos antes** ou horários personalizados por usuário/compromisso).
+   - Agendamento automático de avisos (**1 dia antes**, **1 hora antes**, **15 minutos antes** ou horários personalizados por usuário/compromisso). Ao criar pelo assistente, se nenhuma antecedência ainda puder ser usada e o compromisso for futuro, o app programa um lembrete **na hora** e informa isso na confirmação.
    - **Web Push API + Service Worker** (`/sw.js`) com chaves VAPID persistentes, funcionando mesmo com o aplicativo fechado em dispositivos compatíveis.
    - Integração opcional para **Telegram**, **WhatsApp** (Meta WhatsApp Cloud API ou Twilio) e **SMS** (Twilio).
 4. **Módulo de Lista de Supermercado Inteligente**:
